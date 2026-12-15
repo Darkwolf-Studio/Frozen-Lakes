@@ -1,0 +1,26 @@
+# Generated game data and native builds
+/build/
+/runtime/build/
+/runtime/CommonLibSSE-NG-VR/
+/runtime/Data/SKSE/Plugins/*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.zip
+*.7z
+
+# Local tools, test saves and logs
+.vs/
+.vscode/
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+*.user
+*.ess
+*.skse
+*.log
+*.dmp
+.env
+.env.*
