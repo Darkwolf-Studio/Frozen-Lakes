@@ -6,7 +6,7 @@ Frozen Lakes adds seasonal, walkable ice to 20 lakes and ponds across Skyrim, Da
 
 ## Build from source
 
-The [source-1.0.4](../../tree/source-1.0.4) tag matches the Nexus source archive. It builds the **1.0.3 desktop plugin** and the **1.0.4 VR patch**. VR uses the desktop data files with the VR DLL.
+The [source-1.0.4](https://github.com/Darkwolf-Studio/Frozen-Lakes/tree/source-1.0.4) tag matches the Nexus source archive. It builds the **1.0.3 desktop plugin** and the **1.0.4 VR patch**. VR uses the desktop data files with the VR DLL.
 
 1. [Generate the lake data](Assets-Build.txt) from your own Skyrim installation.
 2. [Compile the SKSE plugin](runtime/README.txt) on Windows. The build script runs the native tests with CTest.
