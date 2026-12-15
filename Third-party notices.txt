@@ -1,0 +1,15 @@
+Frozen Lakes credits
+
+Frozen Lakes and the original Ice NG mesh are by Ckw25. The Frozen Lakes native code is available under the GNU General Public License, version 3. The ice mesh has its own terms. The source archive is available with the mod's downloads.
+
+The plugins use alandtse's CommonLibSSE-NG, licensed under GPL-3.0-or-later with its Modding Exception and GPL-3.0 Linking Exception. The accompanying license texts include Ryan McKenzie's original MIT notice and notices for the SDK's dependencies.
+https://github.com/alandtse/CommonLibSSE-NG
+
+The water lookup draws on powerofthree's Splashes of Skyrim. The optional settings panel uses Thiago Kaique's SKSE Menu Framework API. Both projects provide their code under the MIT License.
+https://github.com/powerof3/Splashes-of-Skyrim
+https://github.com/Thiago099/SKSE-Menu-Framework-SDK
+
+Skyrim is by Bethesda Game Studios. Thanks to the Skyrim Script Extender team, meh321 for Address Library for SKSE Plugins and alandtse for VR Address Library.
+https://skse.silverlock.org/
+https://www.nexusmods.com/skyrimspecialedition/mods/32444
+https://www.nexusmods.com/skyrimspecialedition/mods/58101

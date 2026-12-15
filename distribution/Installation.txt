@@ -1,0 +1,70 @@
+Frozen Lakes 1.0.3
+
+Updating from an earlier version
+
+Close Skyrim and install the new main file over the old version. Keep your
+SKSE/Plugins/FrozenLakes.ini settings. VR users must also update the VR patch
+and let it overwrite the main DLL. Use the 1.0.4 VR patch with main file 1.0.3.
+
+Shorelines and hot springs
+
+The ice follows the shallow shelves on Lake Ilinalta. If you use Seasons of
+Skyrim, keep both files in the Seasons folder enabled. They let the mineral
+pool beds and water surfaces keep their own materials in winter. Other mods
+that add their own ice can still cover water independently.
+
+Waterwheels and geese
+
+Waterwheels using Skyrim's farmhouse or Solitude models stop and lose their
+spray when lake ice reaches the paddles. They turn again once the full sweep
+is clear. This leaves the sawmill controls and the mill's sound loop alone.
+
+A swimming goose with a walking animation can regain its footing where solid
+ice has formed. This applies to nearby actors identified by goose or geese in
+their name, race, editor ID or skeleton path. It leaves open water and broken
+ice alone. Decorative models and scripted movement are outside this check.
+
+Installation for Windows
+
+1. Find your game version under SkyrimSE.exe > Properties > Details. Install SKSE64
+   and Address Library for that version and storefront, plus the Microsoft Visual C++
+   x64 runtime.
+2. Install the main Frozen Lakes file with Mod Organizer 2 or Vortex. Enable
+   FrozenLakes.esp and deploy if you use Vortex.
+3. Start the game through SKSE. Skyrim VR also needs the separate VR patch.
+
+Finding the ice
+
+Visit Half-Moon Mill on Lake Ilinalta in winter. By default, winter runs from Evening
+Star through Sun's Dawn. Skyrim begins in Last Seed, when the lake is usually open
+water. As the seasons change, ice grows or recedes between visits.
+
+With Survival Mode on, the lake near you responds to Skyrim's outdoor cold level. If
+Survival Mode is off or its reading is unavailable, Frozen Lakes uses active
+Frostfall temperatures when available. Without either, the lake follows its usual
+seasonal cycle.
+
+In SKSE/Plugins/FrozenLakes.ini, Mode=Auto follows Seasons of Skyrim when available
+or Skyrim's calendar otherwise. For year-round ice, close the game and set
+Mode=AlwaysFrozen under [Seasons]. Adjust brightness, tint and timing in the INI or
+with the optional SKSE Menu Framework.
+
+Using other mods
+
+Seasons/FrozenLakes_SNOW.ini keeps Seasons of Skyrim from applying a second
+snow material to the ice. Leave this file enabled. Seasons still controls the
+time of year in Auto mode. The file has no effect without Seasons of Skyrim.
+
+Use one lake-freezing mod per profile. If a character already uses Ice NG or a
+combined Snowrim edition with lake ice, keep that save on its original profile and
+start a new character with Frozen Lakes. Shoreline or water-level changes from other
+mods may need a patch.
+
+SKSE64
+https://skse.silverlock.org/
+
+Address Library for SKSE Plugins
+https://www.nexusmods.com/skyrimspecialedition/mods/32444
+
+Microsoft Visual C++ x64 runtime
+https://aka.ms/vs/17/release/vc_redist.x64.exe

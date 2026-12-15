@@ -1,0 +1,28 @@
+Game versions
+
+Supported Steam runtimes
+
+SkyrimSE.exe    SKSE64
+1.5.97          2.0.20
+1.6.318         2.1.2
+1.6.323         2.1.3
+1.6.342         2.1.4
+1.6.353         2.1.5
+1.6.629         2.2.0
+1.6.640         2.2.3
+1.6.1130        2.2.5
+1.6.1170        2.2.6
+1.7.99          2.3.0
+1.7.104         2.3.1
+
+Experimental versions
+
+Steam    1.5.3, 1.5.16, 1.5.23, 1.5.39, 1.5.50, 1.5.53, 1.5.62, 1.5.73, 1.5.80
+GOG      1.6.659, 1.6.1179
+VR       1.4.15 with the separate VR patch, SKSEVR 2.0.12 and VR Address Library
+
+In-game support is unconfirmed for these experimental versions. On GOG, use the GOG
+downloads for SKSE64 and Address Library.
+
+Frozen Lakes supports the Windows editions listed above. Steam 1.6.317, GOG 1.6.1170,
+Epic, Game Pass, consoles and the original 32-bit Skyrim are unsupported.

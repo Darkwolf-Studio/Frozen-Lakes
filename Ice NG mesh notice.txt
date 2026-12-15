@@ -1,0 +1,11 @@
+Ice NG mesh
+
+The lake geometry in Frozen Lakes is based on Ckw25's original Ice NG
+mesh and collision. The source file is ice_surface_tile_01.nif.
+
+From the Ice NG Asset License
+
+"The native source-code GPL does not automatically license Ice NG's art assets."
+
+"These assets are project-owned. This notice permits their redistribution in
+official Ice NG packages; it does not grant separate third-party reuse rights."

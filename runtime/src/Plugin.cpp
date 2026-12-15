@@ -1,0 +1,1902 @@
+// Native lake streaming and owned-surface interaction, adapted from Ice NG.
+#include <RE/Skyrim.h>
+#include <SKSE/SKSE.h>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/spdlog.h>
+#include <Windows.h>
+#include "LakeWater.h"
+#include "LakeMills.h"
+#include "LakeShore.h"
+#include "LakeStreaming.h"
+#include "LakeBuild.h"
+#include "AmmoImpact.h"
+#include "MeleeSweep.h"
+#include "MeleeMesh.h"
+#include "LakeEdges.h"
+#include "LakeHoles.h"
+#include "DistantIce.h"
+#include "StandaloneLakeLighting.h"
+#include "LakeAppearance.h"
+#include "LakeSeason.h"
+#include "SeasonalProviders.h"
+#include "LakeGear.h"
+#include "LakePressure.h"
+#include "LakeShock.h"
+#include "LakeRuntime.h"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <unordered_set>
+#include <utility>
+
+namespace
+{
+    using namespace Lake;
+    using Clock=std::chrono::steady_clock;
+    using RE::BSContainer::ForEachResult;
+    constexpr std::uint32_t saveID=0x534b4c46, record=0x4543494c;  // FLKS
+    constexpr std::uint32_t seasonalRecord=0x53414553; // SEAS
+    struct Basin {
+        RE::FormID world{};
+        lake_season::Climate climate{};
+        lake_season::Bounds bounds;
+        std::vector<lake_season::Cell> tiles;
+        lake_season::Thermal thermal;
+        std::optional<lake_season::Mask> visible;
+        bool applied{};
+    };
+    struct SavedSeason {
+        double shore,center,hour;
+        std::uint32_t basin;
+        std::uint16_t visibleShore,visibleCenter; // 257 = no exterior visit
+    };
+    static_assert(sizeof(SavedSeason)==32);
+    std::unordered_map<std::uint32_t,Basin> basins;
+    double sampledHour=-1;
+    bool seasonalEnabled=true, legacyExterior=false,frontTemplatesReady=false;
+    struct World {
+        Heights heights;
+        Heights frozen;
+        std::unordered_map<Tile,std::uint32_t,TileHash> basinAt;
+        std::unordered_set<Tile,TileHash> lakeCells;
+        DamageMap damage;
+        Origins waterRefs;
+    };
+    // Temporary references may share a form ID. Use the engine's
+    // generation-bearing handle for a single placement, never for saves.
+    using RefKey=RE::ObjectRefHandle::native_handle_type;
+    struct Active { RE::ObjectRefHandle handle; RefKey id; bool cracked; float surface; const lake_holes::Rim* rim{}; const lake_edges::Edge* edge{}; };
+    struct Underfoot {
+        RefKey support;
+        std::uint8_t bin;
+        lake_pressure::Result event;
+        float weight;
+    };
+    struct Pending {
+        Active ref;
+        Clock::time_point started;
+        std::optional<Underfoot> underfoot;
+    };
+    struct Retiring {
+        RE::NiPointer<RE::TESObjectREFR> owner;
+        RE::FormID cell;
+        lake_streaming::Phase phase{lake_streaming::Phase::cancel};
+    };
+    std::unordered_map<const RE::TESObjectREFR*,Retiring> retiring;
+    struct StreamStats {
+        unsigned queued{}, mounted{}, disabled{}, deleted{}, cancelled{}, failed{}, resized{};
+        Clock::time_point nextReport{};
+    };
+    StreamStats streamStats;
+    std::unordered_map<RE::FormID,World> worlds;
+    std::mutex damageMutex;
+    std::unordered_map<Patch,Active,PatchHash> live;
+    std::unordered_map<Patch,Pending,PatchHash> pending;
+    std::unordered_map<Patch,Clock::time_point,PatchHash> retry;
+    std::unordered_set<Patch,PatchHash> desired;
+    std::unordered_map<RefKey,Patch> byRef;
+    std::unordered_set<RE::FormID> inspected;
+    struct Hit { RefKey id{}; RE::NiPoint3 point{}; Patch patch{}; Tile tile{}; };
+    std::array<FlameFootprint<Hit>,4> flameHeat;
+    lake_ammo::Shots<RE::ObjectRefHandle> arrowHits;
+    struct RecentImpact { Clock::time_point at; float strength; };
+    std::unordered_map<Tile,RecentImpact,TileHash> recent;
+    RE::TESObjectSTAT* tileBase{};
+    RE::TESObjectSTAT* crackedBase{};
+    RE::FormID currentWorld{};
+    std::vector<Patch> wanted, visualHandoff;
+    std::size_t nextPatch{};
+    Splits splitPatches,frontSplits;
+    Tile previous{};
+    bool dirty=true, airborne=false, rescueOnEntry=true, loggedCollision=false;
+    float highZ{};
+    RE::NiPoint3 lastAirPosition{};
+    Clock::time_point lastAirSample{};
+    lake_pressure::Tracker pressure;
+    Clock::time_point refresh{};
+    std::atomic_bool running=false, queued=false;
+    std::atomic_uint generation{};
+    PTP_TIMER timer{};
+    const SKSE::LoadInterface* loader{};
+    bool ownsSurfaces=false;
+    std::uint32_t lastLocalBasin=0;
+    RE::FormID lastScannedCell=0;
+    std::optional<Tile> swimmerPocket;
+    Clock::time_point shoreUpdate{},wheelScan{};
+    std::unordered_map<RE::FormID,Clock::time_point> recentlyLifted;
+
+    RE::FormID resolveMapID(RE::TESDataHandler* data,const std::string& key) {
+        auto bar=key.find('|');
+        if(bar==std::string::npos || key.size()>256) return 0;
+        try {
+            auto local=std::stoul(key.substr(bar+1),nullptr,16);
+            return data->LookupFormID(static_cast<RE::FormID>(local),key.substr(0,bar));
+        } catch(const std::exception&) { return 0; }
+    }
+    bool loadBasins(RE::TESDataHandler* data) {
+        std::ifstream file("Data/SKSE/Plugins/FrozenLakeBasins.tsv");
+        if(!file) return false;
+        std::string line;
+        while(std::getline(file,line)) {
+            if(line.empty() || line[0]=='#') continue;
+            std::istringstream row(line);
+            std::string key,climate;
+            Tile tile;
+            std::uint32_t number{};
+            int rank{};
+            if(!(row>>key>>tile.x>>tile.y>>number>>climate>>rank) || !number || rank<0 || rank>255) return false;
+            auto id=resolveMapID(data,key);
+            if(!id) continue;  // World provider absent from this load order.
+            const auto wi=worlds.find(id);
+            if(wi==worlds.end() || !wi->second.heights.contains(tile)) return false;
+            auto& w=wi->second;
+            if(!w.basinAt.emplace(tile,number).second) return false;
+            lake_season::Climate band;
+            if(climate=="arctic") band=lake_season::Climate::arctic;
+            else if(climate=="cold") band=lake_season::Climate::cold;
+            else if(climate=="mild") band=lake_season::Climate::mild;
+            else return false;
+            auto& b=basins[number];
+            if(b.world && (b.world!=id || b.climate!=band)) return false;
+            b.world=id; b.climate=band;
+            b.bounds.include(tile);
+            b.tiles.push_back({tile,static_cast<std::uint8_t>(rank)});
+        }
+        for(auto& [id,b]:basins)
+            lake_season::buildCornerRanks(b.tiles,[&](Tile t){ return lake_edges::outlet(b.world,t)!=nullptr; });
+        return !basins.empty() && std::ranges::all_of(worlds,[](const auto& item){
+            return item.second.basinAt.size()==item.second.heights.size();
+        });
+    }
+    void loadMap() {
+        std::ifstream file{std::filesystem::path("Data/SKSE/Plugins/FrozenLakes.tsv")};
+        if (!file) { spdlog::error("Missing FrozenLakes.tsv"); return; }
+        auto* data=RE::TESDataHandler::GetSingleton();
+        spdlog::info("Loaded {} shaped river-edge tiles",lake_edges::load(data));
+        frontTemplatesReady=lake_edges::loadFronts(data);
+        if(frontTemplatesReady) spdlog::info("Loaded 28 seasonal ice front templates");
+        else spdlog::warn("Incomplete FrozenLakeFronts.tsv or seasonal ice forms; using tile-based seasonal coverage");
+        spdlog::info("Loaded {} lake opening profiles",lake_holes::load(data));
+        tileBase=data->LookupForm<RE::TESObjectSTAT>(0x800,"FrozenLakes.esp");
+        crackedBase=data->LookupForm<RE::TESObjectSTAT>(0x801,"FrozenLakes.esp");
+        if (!tileBase) { spdlog::error("Missing FrozenLakes.esp ice static 0x800"); return; }
+        std::string line;
+        unsigned entries=0, bad=0;
+        while (std::getline(file,line)) {
+            if(line.empty() || line.front()=='#') continue;
+            std::istringstream in(line);
+            Tile t; float z;
+            if (!(in>>t.x>>t.y>>z) || !std::isfinite(z) || std::abs(z)>300000 || std::abs(double(t.x))>20000 || std::abs(double(t.y))>20000) { ++bad; continue; }
+            RE::FormID id=0x3c;
+            std::string key;
+            if(in>>key) id=resolveMapID(data,key);
+            if(!id) continue;
+            if(in>>key) {
+                auto placed=resolveMapID(data,key);
+                if(!placed) { ++bad; continue; }
+                worlds[id].waterRefs[t]=placed;
+            }
+            if (id && worlds[id].heights.try_emplace(t,z).second) {
+                lake_shore::shoreCells(t,[&](Tile cell){worlds[id].lakeCells.insert(cell);});
+                ++entries;
+            }
+        }
+        spdlog::info("Loaded {} lake tiles in {} worldspaces, skipped {} invalid rows",entries,worlds.size(),bad);
+        if(!loadBasins(data)) {
+            spdlog::error("Invalid or missing FrozenLakeBasins.tsv; using fixed year-round surfaces.");
+            basins.clear();
+            for(auto& [id,w]:worlds) { w.basinAt.clear(); w.frozen=w.heights; }
+        } else spdlog::info("Loaded {} seasonal lake basins",basins.size());
+    }
+
+    double hour() {
+        const auto* c=RE::Calendar::GetSingleton();
+        const double elapsed=c ? c->GetHoursPassed() : 0.0;
+        return std::isfinite(elapsed) ? std::max(0.0,elapsed) : 0.0;
+    }
+    void sampleSeasons(RE::FormID world, Tile player,double when,bool entered) {
+        if(basins.empty() || (!entered && std::floor(when)==sampledHour)) return;
+        const auto input=lake_providers::sample(world!=0,when);
+        const auto tuning=lake_settings::snapshot();
+        seasonalEnabled=input.seasonal;
+        std::uint32_t local=0;
+        if(const auto w=worlds.find(world); w!=worlds.end()) {
+            // Weather at a shore or lakeside building applies to the nearest
+            // mapped water within 12 tiles (just under one exterior cell).
+            int nearest=145;
+            for(int y=-12;y<=12;++y) for(int x=-12;x<=12;++x) {
+                const int d=x*x+y*y;
+                if(d>144 || d>nearest) continue;
+                const auto tile=w->second.basinAt.find({player.x+x,player.y+y});
+                if(tile!=w->second.basinAt.end() && (d<nearest || tile->second<local)) {
+                    local=tile->second;
+                    nearest=d;
+                }
+            }
+        }
+        std::scoped_lock guard(damageMutex);
+        for(auto& [number,b]:basins) {
+            const double bias=(local==number && lastLocalBasin==number && !entered) ? input.localBias : 0.;
+            lake_season::advance(b.thermal,b.climate,b.tiles.size(),input.season,when,bias,tuning.freezeRate,tuning.thawRate);
+        }
+        lastLocalBasin=local;
+        sampledHour=std::floor(when);
+    }
+    bool basinHidden(const Basin& b) {
+        if(!distant_ice::hidden(b.bounds)) return false;
+        const auto overlaps=[&](const auto& item){return b.bounds.overlaps(item.first);};
+        return std::ranges::none_of(live,overlaps) && std::ranges::none_of(pending,overlaps);
+    }
+    void publishSeasons(World& w,RE::FormID world,Tile player) {
+        std::scoped_lock guard(damageMutex);
+        bool changed=false;
+        auto& fronts=lake_edges::seasonal[world];
+        for(auto& [number,b]:basins) {
+            if(b.world!=world) continue;
+            const auto target=seasonalEnabled ? lake_season::mask(b.thermal.front) : lake_season::Mask{0,256};
+            const int distance=b.bounds.distance(player);
+            const auto display=lake_season::visitMask(b.visible,target,legacyExterior,distance,[&]{return basinHidden(b);});
+            if(!b.visible || *b.visible!=display) {
+                b.visible=display;
+                b.applied=false;
+            }
+            if(b.applied) continue;
+            std::size_t partial=0;
+            for(const auto& cell:b.tiles) {
+                const auto tile=cell.tile;
+                const unsigned mask=frontTemplatesReady ? cell.footprint(display) : (display.contains(cell.rank)?15u:0u);
+                if(mask) w.frozen.insert_or_assign(tile,w.heights.at(tile));
+                else w.frozen.erase(tile);
+                if(mask && mask!=15) {
+                    fronts.insert_or_assign(tile,lake_season::frontKey(tile,mask));
+                    ++partial;
+                } else fronts.erase(tile);
+            }
+            b.applied=true;
+            changed=true;
+            dirty=true;
+            spdlog::info("Season visit basin {} ice ranks [{}, {}), thermal {:.3f}, engine hour {:.2f}, {} contour tiles",
+                number,b.visible->shore,b.visible->center,b.thermal.front.amount(),b.thermal.lastHour,partial);
+        }
+        if(changed) {
+            frontSplits.clear();
+            lake_edges::isolateTiles(fronts,frontSplits);
+        }
+        legacyExterior=false;
+    }
+    // Only temporarily created refs matching our own base are ever removed.
+    bool owned(const RE::TESObjectREFR* ref) {
+        if(!ref || !ref->IsDynamicForm()) return false;
+        const auto* base=ref->GetBaseObject();
+        return base && (base==tileBase || base==crackedBase || lake_edges::bases.contains(base) || lake_holes::bases.contains(base));
+    }
+    using Owner=RE::NiPointer<RE::TESObjectREFR>;
+    bool usableIce(RE::TESObjectREFR* ref) {
+        return ref && !ref->GetReferenceRuntimeData().preDestroyed && !ref->IsDeleted() && owned(ref);
+    }
+    RefKey keyOf(RE::TESObjectREFR* ref) {
+        return usableIce(ref) ? ref->GetHandle().native_handle() : 0;
+    }
+    bool attached(RE::TESObjectCELL* cell) {
+        return cell && cell->IsAttached() && cell->GetRuntimeData().loadedData;
+    }
+    bool queueIdle(RE::TESObjectCELL* cell) {
+        const auto* data=cell->GetRuntimeData().loadedData;
+        return data && data->refsFullyLoaded && data->criticalQueuedRefCount==0 && data->queuedRefCount==0;
+    }
+    Owner placed(const Active& a) {
+        auto ref=a.handle.get();
+        if(!usableIce(ref.get()) || ref->IsDisabled() || !attached(ref->GetParentCell()) ||
+           retiring.contains(ref.get())) return {};
+        return ref;
+    }
+
+    // Disable and final deletion must not run back to back. Skyrim can
+    // still have a queued job with the reference and its old ice root.
+    // Keep a strong owner until the model is gone and the cell is quiet.
+    bool advanceRetirement(Retiring& old) {
+        using namespace lake_streaming;
+        auto* ref=old.owner.get();
+        if(old.phase==Phase::deleted || !usableIce(ref)) return true;
+        auto* cell=ref->GetParentCell();
+        if(!attached(cell) || cell->GetFormID()!=old.cell) {
+            inspected.erase(old.cell);
+            return true;
+        }
+        auto* root=ref->Get3D();
+        const bool mounted=root && root->parent && root->GetCollisionObject();
+        switch(next(old.phase,true,ref->IsDisabled(),root!=nullptr,mounted,queueIdle(cell))) {
+        case Cleanup::disable:
+            ++streamStats.disabled;
+            old.phase=Phase::disabling;
+            ref->SetCollision(false);
+            ref->Disable();
+            break;
+        case Cleanup::erase:
+            ++streamStats.deleted;
+            old.phase=Phase::deleted;
+            ref->SetDelete(true);
+            break;
+        case Cleanup::release: return true;
+        case Cleanup::wait: break;
+        }
+        return false;
+    }
+    void retireOwner(Owner owner) {
+        // Key the hold by the pinned owner itself so that a reused form
+        // number cannot suppress another pending retirement.
+        auto* key=owner.get();
+        if(!usableIce(key) || retiring.contains(key)) return;
+        auto* cell=owner->GetParentCell();
+        if(!attached(cell)) {
+            if(cell) inspected.erase(cell->GetFormID());
+            return;
+        }
+        auto [it,inserted]=retiring.try_emplace(key,Retiring{std::move(owner),cell->GetFormID()});
+        // A broken sheet must stop supporting the player as soon as its
+        // replacement is ready. Final deletion runs on a later update.
+        if(inserted && advanceRetirement(it->second)) retiring.erase(it);
+    }
+    void destroy(const Active& a) {
+        retireOwner(a.handle.get());
+    }
+    void drainRetired() {
+        const auto now=Clock::now();
+        if(now>=streamStats.nextReport && streamStats.queued) {
+            spdlog::info("Lake stream: {} requested, {} mounted, {} pending, {} cancelled, {} failed, {} disabled, {} deleted, {} retiring, {} scale retries, {} live, {} indexed",
+                streamStats.queued,streamStats.mounted,pending.size(),streamStats.cancelled,streamStats.failed,
+                streamStats.disabled,streamStats.deleted,retiring.size(),streamStats.resized,live.size(),byRef.size());
+            streamStats.nextReport=now+std::chrono::seconds(30);
+        }
+        for(auto it=retiring.begin();it!=retiring.end();) {
+            if(advanceRetirement(it->second)) it=retiring.erase(it);
+            else ++it;
+        }
+    }
+    void clearLive(bool retire) {
+        if(swimmerPocket && worlds.contains(currentWorld)) {
+            auto& w=worlds.at(currentWorld);
+            w.frozen[*swimmerPocket]=w.heights.at(*swimmerPocket);
+        }
+        swimmerPocket.reset();
+        arrowHits={};
+        pressure.reset();
+        lake_gear::reset();
+        lake_mills::reset();
+        shoreUpdate=wheelScan={};
+        recentlyLifted.clear();
+        distant_ice::reset();
+        if(retire) {
+            for(auto& [p,a]:live) destroy(a);
+            for(auto& [p,a]:pending) destroy(a.ref);
+        } else {
+            // Never carry a reference or an outstanding deletion into a save.
+            retiring.clear();
+            streamStats={};
+        }
+        pending.clear(); retry.clear(); desired.clear();
+        live.clear(); byRef.clear(); inspected.clear(); wanted.clear(); visualHandoff.clear(); recent.clear(); flameHeat={}; splitPatches.clear(); frontSplits.clear();
+        currentWorld=0; lastScannedCell=0; dirty=true; airborne=false; rescueOnEntry=true; loggedCollision=false;
+    }
+    void removePatch(Patch p) {
+        auto a=live.find(p);
+        if(a==live.end()) return;
+        if(auto entry=byRef.find(a->second.id); entry!=byRef.end() && entry->second==p) byRef.erase(entry);
+        destroy(a->second);
+        live.erase(a);
+    }
+    void promote(Patch p,const Active& a,const Owner& ref) {
+        if(live.contains(p)) removePatch(p);
+        ++streamStats.mounted;
+        live[p]=a;
+        byRef[a.id]=p;
+        if(a.rim) {
+            // Do not leave the collision of an old coarse sheet across the
+            // opening after its replacement rim has actually loaded.
+            std::vector<Patch> old;
+            for(const auto& [other,ref]:live) if(other.size>1 && covers(other,p.first)) old.push_back(other);
+            for(auto patch:old) removePatch(patch);
+        }
+        {
+            std::optional<CrackPoint> mark;
+            if(a.cracked) {
+                std::scoped_lock guard(damageMutex);
+                mark=crackMark(worlds.at(currentWorld).damage,p.first);
+            }
+            distant_ice::map_surface(ref->Get3D(),p,mark);
+        }
+        if (!loggedCollision) {
+            loggedCollision=true;
+            spdlog::info("Walkable ice active in world {:08X}, tile ({}, {}), reference {:08X}, with loaded 3D and collision",
+                         currentWorld,p.first.x,p.first.y,ref->GetFormID());
+        }
+    }
+    bool commitPressure(Patch p,const Underfoot& hit);
+    void checkPending() {
+        using lake_streaming::Load;
+        const auto now=Clock::now();
+        for(auto it=pending.begin();it!=pending.end();) {
+            auto p=it->first;
+            auto& candidate=it->second;
+            auto ref=placed(candidate.ref);
+            auto* model=ref ? ref->Get3D() : nullptr;
+            const auto state=lake_streaming::pending(candidate.underfoot.has_value() || desired.contains(p),
+                ref!=nullptr,model && model->parent,model && model->GetCollisionObject(),
+                ref && queueIdle(ref->GetParentCell()),now-candidate.started>std::chrono::seconds(5));
+            if(state==Load::wait) { ++it; continue; }
+            if(state==Load::promote && !lake_streaming::fits(p.size,model->world.scale)) {
+                // Never resize a live Havok body in place. Keep the previous
+                // support, then retry through the ordinary placement path.
+                ++streamStats.resized;
+                destroy(candidate.ref);
+                dirty=true;
+            } else if(state==Load::promote && (!candidate.underfoot || commitPressure(p,*candidate.underfoot))) {
+                promote(p,candidate.ref,ref);
+            } else {
+                if(state==Load::discard && ref && desired.contains(p)) ++streamStats.failed;
+                else ++streamStats.cancelled;
+                destroy(candidate.ref);
+                if(!candidate.underfoot && desired.contains(p)) retry[p]=now+std::chrono::seconds(3);
+            }
+            it=pending.erase(it);
+        }
+    }
+    void checkPreviousRefs(RE::TESObjectCELL* cell,bool scanWheels=false) {
+        const bool first=inspected.insert(cell->GetFormID()).second;
+        if(!first && !scanWheels) return;
+        std::vector<Owner> old;
+        cell->ForEachReference([&](RE::TESObjectREFR* ref){
+            if(ref && !ref->IsDeleted()) {
+                const auto* base=ref->GetBaseObject();
+                if(base && (base->Is(RE::FormType::MovableStatic) || base->Is(RE::FormType::Static)))
+                    lake_mills::observe(ref);
+            }
+            if(first && usableIce(ref) && !retiring.contains(ref)) {
+                const auto key=keyOf(ref);
+                if(key && !byRef.contains(key) && std::ranges::none_of(pending,[&](const auto& item) {
+                    return item.second.ref.id==key;
+                })) old.emplace_back(ref);
+            }
+            return ForEachResult::kContinue;
+        });
+        for(const auto& ref:old) retireOwner(ref);
+    }
+    bool spawn(Patch p, const World& w, RE::TESWorldSpace* space, bool scar,const lake_holes::Rim* rim,
+               std::optional<Underfoot> pressureHit={}) {
+        auto* game=RE::TES::GetSingleton();
+        RE::NiPoint3 pos{center(p.first.x,p.size),center(p.first.y,p.size),w.heights.at(p.first)};
+        auto* cell=game->GetCell(pos);
+        if(!attached(cell) || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=space) return false;
+        checkPreviousRefs(cell);
+        auto water=liveWater(game,cell,space,pos,p.first,w.waterRefs);
+        if(!water || !submergedTerrain(game,pos,*water,p.size)) {
+            if(p.size>1 && splitPatches.insert(p).second) dirty=true;
+            return false;
+        }
+        pos.z=origin_z(*water,p.size);
+        auto* base=scar?crackedBase:tileBase;
+        const auto* edge=lake_edges::find(space->GetFormID(),p.first);
+        if(rim) {
+            base=rim->base;
+        } else if(edge) {
+            if(p.size!=1 || !edge->bases[scar]) return false;
+            base=edge->bases[scar];
+        }
+        auto handle=RE::TESDataHandler::GetSingleton()->CreateReferenceAtLocation(base,pos,{},cell,space,nullptr,nullptr,{},false,true);
+        auto ref=handle.get();
+        if(!ref) return false;
+        ++streamStats.queued;
+        ref->SetTemporary();
+        ref->SetScale(.5f*p.size);
+        ref->SetCollision(true);
+        Active a{handle,handle.native_handle(),scar,surface_z(*water),rim,edge};
+        // CreateReferenceAtLocation already schedules the engine's model
+        // load. Never race it with Load3D or publish a provisional root.
+        auto* model=ref->Get3D();
+        if(model && model->parent && model->GetCollisionObject() && lake_streaming::fits(p.size,model->world.scale) && placed(a)) {
+            if(pressureHit && !commitPressure(p,*pressureHit)) {
+                destroy(a);
+                return false;
+            }
+            promote(p,a,ref);
+        } else {
+            pending.emplace(p,Pending{a,Clock::now(),pressureHit});
+        }
+        return true;
+    }
+
+    void impact(Hit h,float amount,const char* cause,bool heat=false,std::optional<std::uint8_t> chosenBin={}) {
+        // A delayed physics callback and a cracked-model swap can both outlive an
+        // FF reference. Damage belongs to the world point hit by this attack.
+        if(!running || !h.id || !worlds.contains(currentWorld)) return;
+        const auto t=h.tile;
+        if(!covers(h.patch,t) || !worlds.at(currentWorld).frozen.contains(t)) return;
+        if(auto* edge=lake_edges::find(currentWorld,t); edge && !edge->covers(t,h.point.x,h.point.y)) return;
+        auto now=Clock::now();
+        auto earlier=recent.find(t);
+        if(earlier!=recent.end() && now-earlier->second.at<std::chrono::milliseconds(240)) {
+            const auto extra=extra_force(earlier->second.strength,amount);
+            if(extra<=0) return;
+            earlier->second.strength=amount;
+            amount=extra;
+        } else recent[t]={now,amount};
+        bool broke,wasCracked;
+        std::uint8_t bin;
+        float before,after;
+        const auto when=hour();
+        {
+            std::scoped_lock guard(damageMutex);
+            auto& damage=worlds.at(currentWorld).damage;
+            if(open(damage,t,when)) return;
+            const auto prior=damage.find(t);
+            before=prior==damage.end() ? 0.f : residual(prior->second,when);
+            wasCracked=cracked(damage,t,when);
+            const auto* edge=lake_edges::find(currentWorld,t);
+            bin=chosenBin ? *chosenBin : lake_holes::impactBin(edge,heat,t,h.point.x,h.point.y);
+            if(!lake_holes::get(edge?edge->variant:-1,heat,bin,0)) return;
+            broke=strike(damage,t,amount,when,bin,heat);
+            after=broke ? 1.f : residual(damage.at(t),when);
+        }
+        static unsigned logged=0;
+        static Clock::time_point next{};
+        if(logged<24 || now>=next) {
+            const auto actor=RE::PlayerCharacter::GetSingleton()->GetPosition();
+            spdlog::info("Ice damage {} actor ({}, {}), point ({:.0f}, {:.0f}, {:.0f}), tile ({}, {}), patch ({}, {}) x{}, handle {:08X}, hour {:.3f}, stress {:.2f} -> {:.2f}",
+                cause,axis(actor.x),axis(actor.y),h.point.x,h.point.y,h.point.z,t.x,t.y,h.patch.first.x,h.patch.first.y,
+                h.patch.size,h.id,when,before,after);
+            ++logged; next=now+std::chrono::seconds(3);
+        }
+        if(broke) {
+            spdlog::info("Lake ice opened by {} at ({}, {}), contact bin {}",cause,t.x,t.y,bin);
+        } else if(!wasCracked) {
+            spdlog::info("Lake ice struck by {} at ({}, {}), strength {:.2f}",cause,t.x,t.y,amount);
+        }
+        dirty=true;
+    }
+    bool solidContact(const Hit& h) {
+        const auto patch=live.find(h.patch);
+        if(!running || !h.id || patch==live.end() || patch->second.id!=h.id ||
+           projectileTile(h.patch,h.point)!=h.tile) return false;
+        const auto w=worlds.find(currentWorld);
+        if(w==worlds.end() || !w->second.frozen.contains(h.tile)) return false;
+        const auto* bank=lake_edges::find(currentWorld,h.tile);
+        return (!bank || bank->covers(h.tile,h.point.x,h.point.y)) &&
+               (!patch->second.rim || !patch->second.rim->inside(h.tile,h.point.x,h.point.y));
+    }
+    std::optional<float> shoreSurface(float x,float y) {
+        return lake_shore::surfaceAt(x,y,[&](Tile t,Patch p)->lake_shore::SampleResult {
+            const auto it=live.find(p);
+            if(it==live.end())return {};
+            const auto& a=it->second;
+            // A smaller broken sheet takes precedence over any larger patch
+            // being phased out. Never fill a hole from the outgoing patch.
+            if(!solidContact({a.id,{x,y,a.surface},p,t}))return {true,{}};
+            auto ref=placed(a);
+            if(!ref)return {true,{}};
+            auto* model=ref->Get3D();
+            if(!model || !model->GetCollisionObject())return {true,{}};
+            return {true,a.surface};
+        });
+    }
+    bool goose(RE::Actor* actor) {
+        auto* race=actor->GetRace();
+        auto* base=actor->GetActorBase();
+        if(!race||!base||!race->data.flags.any(RE::RACE_DATA::Flag::kWalks))return false;
+        const auto match=[](const char* text){return text && lake_shore::gooseName(text);};
+        if(match(race->GetFormEditorID()) || match(base->GetFormEditorID()) ||
+           match(race->GetName()) || match(base->GetName()))return true;
+        for(const auto& model:race->skeletonModels) if(match(model.GetModel()))return true;
+        return false;
+    }
+    void updateShore(RE::TESWorldSpace* world,Clock::time_point now) {
+        if(now<shoreUpdate)return;
+        shoreUpdate=now+std::chrono::milliseconds(500);
+        lake_mills::update(world,shoreSurface);
+        std::erase_if(recentlyLifted,[&](const auto& item){return now>=item.second;});
+        auto* processes=RE::ProcessLists::GetSingleton();
+        if(!processes || live.empty())return;
+        std::vector<RE::ActorHandle> birds;
+        processes->ForEachHighActor([&](RE::Actor* bird) {
+            if(bird && bird->IsSwimming() && !bird->IsPlayerRef() && bird->GetWorldspace()==world &&
+               !recentlyLifted.contains(bird->GetFormID()) && goose(bird))birds.push_back(bird->GetHandle());
+            return ForEachResult::kContinue;
+        });
+        // No faction, AI, race or swim flag changes. The character controller
+        // leaves the water normally once its feet are supported by solid ice.
+        for(const auto& handle:birds) {
+            auto bird=handle.get();
+            if(!bird || bird->IsDisabled() || bird->IsDeleted() || !bird->Get3D() ||
+               !bird->GetParentCell() || !bird->GetParentCell()->IsAttached() ||
+               !bird->GetCharController() || bird->IsDead() || bird->IsInCombat() ||
+               bird->IsPlayerTeammate() || bird->IsFlying() || bird->IsInRagdollState() ||
+               bird->IsInKillMove() || bird->IsOnMount())continue;
+            auto pos=bird->GetPosition();
+            const auto ice=lake_shore::gooseFooting(pos.x,pos.y,shoreSurface);
+            if(auto z=lake_shore::footing(bird->IsSwimming(),true,pos.z,ice)) {
+                recentlyLifted[bird->GetFormID()]=now+std::chrono::seconds(10);
+                pos.z=*z;
+                bird->SetPosition(pos,true);
+                spdlog::info("Goose {:08X} moved from swim depth to ice at ({:.1f}, {:.1f}, {:.1f})",bird->GetFormID(),pos.x,pos.y,pos.z);
+            }
+        }
+    }
+    void meleeHit(Hit h,bool power,const char* source=nullptr,bool melts=false) {
+        if(!solidContact(h)) return;
+        const auto* bank=lake_edges::find(currentWorld,h.tile);
+        const auto bin=lake_holes::impactBin(bank,melts,h.tile,h.point.x,h.point.y);
+        const auto* rim=lake_holes::get(bank?bank->variant:-1,melts,bin,0);
+        if(!rim || (bank && rim->base==bank->bases[0])) return;
+        const auto when=hour();
+        std::scoped_lock guard(damageMutex);
+        auto& damage=worlds.at(currentWorld).damage;
+        const bool alreadyCracked=cracked(damage,h.tile,when);
+        const auto roll=!power && alreadyCracked ? lake_gear::random01() : 0.f;
+        const auto result=weaponStrike(damage,h.tile,power,when,bin,{h.point.x,h.point.y},roll,melts);
+        if(result==WeaponResult::ignored) return;
+        dirty=true;
+        const char* cause=source ? source : (power?"power strike":"normal strike");
+        if(result==WeaponResult::opened)
+            spdlog::info("Lake ice opened by {} at ({:.0f}, {:.0f})",cause,h.point.x,h.point.y);
+        else if(!alreadyCracked)
+            spdlog::info("Lake ice cracked by {} at ({:.0f}, {:.0f}), tile ({}, {})",
+                         cause,h.point.x,h.point.y,h.tile.x,h.tile.y);
+    }
+    Hit supportingIce(RE::PlayerCharacter* pc,const RE::NiPoint3& feet) {
+        const Tile tile{axis(feet.x),axis(feet.y)};
+        if(!worlds.at(currentWorld).frozen.contains(tile)) return {};
+        auto* ctl=pc->GetCharController();
+        if(!ctl) return {};
+        auto contact=[&](RE::TESObjectREFR* ref) -> Hit {
+            const auto it=byRef.find(keyOf(ref));
+            if(it==byRef.end()) return {};
+            const Hit hit{it->first,feet,it->second,tile};
+            return solidContact(hit) && std::abs(feet.z-live.at(hit.patch).surface)<=24.f ? hit : Hit{};
+        };
+        // Havok can retain the previous sheet's support body across a seam.
+        // Check the actual sole when the cached reference no longer covers it.
+        if(ctl->supportCount>0 && ctl->supportBody) {
+            if(auto hit=contact(ctl->supportBody->GetUserData()); hit.id) return hit;
+        }
+        auto* world=RE::TES::GetSingleton();
+        if(!world) return {};
+        const float scale=RE::bhkWorld::GetWorldScale();
+        RE::bhkPickData pick{};
+        pick.rayInput.from=(feet+RE::NiPoint3{0,0,12})*scale;
+        pick.rayInput.to=(feet-RE::NiPoint3{0,0,32})*scale;
+        RE::CFilter actor{};
+        ctl->GetCollisionFilterInfo(actor);
+        pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
+        pick.rayInput.filterInfo.SetSystemGroup(actor.GetSystemGroup());
+        world->Pick(pick);
+        if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
+        return contact(RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable));
+    }
+    float soleClearance(RE::PlayerCharacter* pc) {
+        const auto worldScale=RE::bhkWorld::GetWorldScale();
+        float radius=24.f * pc->GetScale();
+        for(const auto& shell:pc->GetCharController()->shapes) {
+            if(!shell || !shell->referencedObject || !(worldScale>0.f)) continue;
+            auto* shape=static_cast<const RE::hkpShape*>(shell->referencedObject.get());
+            if(shape->type==RE::hkpShapeType::kCapsule) {
+                const float physical=static_cast<const RE::hkpCapsuleShape*>(shape)->radius/worldScale;
+                if(std::isfinite(physical)) radius=std::max(radius,physical);
+            }
+        }
+        return radius+3.f;
+    }
+    bool readySupport(Patch p) {
+        const auto it=live.find(p);
+        if(it==live.end()) return false;
+        auto ref=placed(it->second);
+        auto* model=ref ? ref->Get3D() : nullptr;
+        return model && model->parent && model->GetCollisionObject() &&
+               lake_streaming::fits(p.size,model->world.scale);
+    }
+    bool canOpen(Tile tile) {
+        const auto& w=worlds.at(currentWorld);
+        return pressureHandoffReady(tile,[](Patch p){return live.contains(p);},
+            [](Patch p){return pending.contains(p);},[&](Tile neighbor){
+                return !w.frozen.contains(neighbor) || readySupport({neighbor,1});
+            });
+    }
+    // A rim may finish streaming after the player has stepped off the
+    // original sheet. Recheck support and boot clearance before opening it.
+    bool commitPressure(Patch p,const Underfoot& hit) {
+        auto* pc=RE::PlayerCharacter::GetSingleton();
+        if(!pc || pc->IsInMidair() || pc->IsSwimming() || pc->IsOnMount()) return false;
+        const auto pos=pc->GetPosition();
+        const auto support=supportingIce(pc,pos);
+        if(support.id!=hit.support || support.tile!=p.first || !readySupport(support.patch)) return false;
+        if(!canOpen(p.first)) {
+            pressure.deferBreak();
+            return false;
+        }
+        const auto* bank=lake_edges::find(currentWorld,p.first);
+        const auto site=lake_holes::siteAt(bank,0,p.first,pos.x,pos.y);
+        if(site.bin!=hit.bin || site.clearance<soleClearance(pc)) {
+            pressure.deferBreak();
+            return false;
+        }
+        {
+            std::scoped_lock guard(damageMutex);
+            if(!strike(worlds.at(currentWorld).damage,p.first,1.f,hour(),hit.bin,0)) return false;
+        }
+        dirty=true;
+        spdlog::info("Lake ice gave way {} at ({:.0f}, {:.0f}), equipped weight {:.1f}",
+            hit.event==lake_pressure::Result::landing?"on landing":"underfoot",pos.x,pos.y,hit.weight);
+        return true;
+    }
+    void updatePressure(RE::PlayerCharacter* pc,const RE::NiPoint3& pos,Clock::time_point now) {
+        if(pc->IsSwimming() || pc->IsOnMount()) {
+            pressure.reset();
+            airborne=false;
+            return;
+        }
+        if(airborne) {
+            const auto dt=std::chrono::duration<double>(now-lastAirSample).count();
+            const double lateral=std::hypot(double(pos.x)-lastAirPosition.x,double(pos.y)-lastAirPosition.y);
+            if(dt<=0 || dt>2 || lateral>96+1500*dt || std::abs(pos.z-lastAirPosition.z)>250+4000*dt)
+                airborne=false;
+        }
+        if(pc->IsInMidair()) {
+            highZ=airborne?std::max(highZ,pos.z):pos.z;
+            lastAirPosition=pos;
+            lastAirSample=now;
+            airborne=true;
+            pressure.reset();
+            return;
+        }
+        const float drop=airborne ? std::max(0.f,highZ-pos.z) : 0.f;
+        airborne=false;
+        const auto h=supportingIce(pc,pos);
+        if(!h.id) { pressure.reset(); return; }
+        const double seconds=std::chrono::duration<double>(now.time_since_epoch()).count();
+        const float weight=lake_gear::equippedWeight(pc);
+        const auto when=hour();
+        auto& w=worlds.at(currentWorld);
+        bool weakened;
+        {
+            std::scoped_lock guard(damageMutex);
+            weakened=weakAtFoot(w.damage,h.tile,when,pos.x,pos.y);
+        }
+        auto event=pressure.step(pos.x,pos.y,seconds,weight,drop,lake_gear::random01,weakened);
+        if(event==lake_pressure::Result::none) return;
+        const auto* bank=lake_edges::find(currentWorld,h.tile);
+        const auto site=lake_holes::siteAt(bank,0,h.tile,pos.x,pos.y);
+        const Patch fine{h.tile,1};
+        if(site.clearance<soleClearance(pc) || pending.contains(fine)) {
+            pressure.deferBreak();
+            return;
+        }
+        if(!canOpen(h.tile)) {
+            if(h.patch.size>1 && splitPatches.insert(h.patch).second) dirty=true;
+            pressure.deferBreak();
+            return;
+        }
+        {
+            std::scoped_lock guard(damageMutex);
+            if(open(w.damage,h.tile,when)) {
+                pressure.deferBreak();
+                return;
+            }
+        }
+        const auto* rim=lake_holes::get(bank?bank->variant:-1,0,site.bin,0);
+        if(!rim || !spawn(fine,w,pc->GetWorldspace(),false,rim,Underfoot{h.id,site.bin,event,weight}))
+            pressure.deferBreak();
+    }
+    enum class Element { none,fire,shock };
+    Element elementalEffect(const RE::EffectSetting* effect) {
+        if(!effect || effect->HasKeywordString("MagicRune") || effect->GetArchetype()==RE::EffectSetting::Archetype::kCloak ||
+           effect->GetArchetype()==RE::EffectSetting::Archetype::kSpawnHazard) return Element::none;
+        if(effect->HasKeywordString("MagicDamageShock") || effect->data.resistVariable==RE::ActorValue::kResistShock)
+            return Element::shock;
+        if(effect->HasKeywordString("MagicDamageFire") || effect->data.resistVariable==RE::ActorValue::kResistFire)
+            return Element::fire;
+        return Element::none;
+    }
+    bool hasShockEffect(const RE::MagicItem* magic) {
+        return magic && std::ranges::any_of(magic->effects,[](const auto* item) {
+            return item && elementalEffect(item->baseEffect)==Element::shock;
+        });
+    }
+    bool hasFireEffect(const RE::MagicItem* magic) {
+        return magic && std::ranges::any_of(magic->effects,[](const auto* item) {
+            return item && elementalEffect(item->baseEffect)==Element::fire;
+        });
+    }
+    bool fireSpell(const RE::MagicItem* magic) {
+        if(!hasFireEffect(magic)) return false;
+        auto delivery=magic->GetDelivery();
+        return delivery==RE::MagicSystem::Delivery::kAimed || delivery==RE::MagicSystem::Delivery::kTargetLocation ||
+               delivery==RE::MagicSystem::Delivery::kTouch;
+    }
+    Element projectileElement(const RE::Projectile& projectile,const RE::MagicItem* source) {
+        const auto* base=projectile.GetProjectileBase();
+        if(base && base->data.flags.any(RE::BGSProjectileData::BGSProjectileFlags::kExplosionAltTrigger))
+            return Element::none; // A rune landing is placement, not detonation.
+        const auto& data=projectile.GetProjectileRuntimeData();
+        if(auto element=elementalEffect(data.avEffect); element!=Element::none) return element;
+        if(!source) return Element::none;
+        Element matched=Element::none,any=Element::none;
+        bool mixedMatch=false,mixedAny=false;
+        for(const auto* item:source->effects) {
+            if(!item || !item->baseEffect) continue;
+            const auto element=elementalEffect(item->baseEffect);
+            if(element==Element::none) continue;
+            if(any!=Element::none && any!=element) mixedAny=true;
+            any=element;
+            if(!base || item->baseEffect->data.projectileBase!=base) continue;
+            if(matched!=Element::none && matched!=element) mixedMatch=true;
+            matched=element;
+        }
+        if(matched!=Element::none) return mixedMatch ? Element::none : matched;
+        return mixedAny ? Element::none : any;
+    }
+    void shockContact(Hit hit) {
+        if(!solidContact(hit)) return;
+        const auto* bank=lake_edges::find(currentWorld,hit.tile);
+        const auto bin=lake_holes::impactBin(bank,0,hit.tile,hit.point.x,hit.point.y);
+        const auto* rim=lake_holes::get(bank?bank->variant:-1,0,bin,0);
+        if(!rim || (bank && rim->base==bank->bases[0])) return;
+        std::scoped_lock guard(damageMutex);
+        if(shockFracture(worlds.at(currentWorld).damage,hit.tile,hour(),bin,{hit.point.x,hit.point.y})) {
+            dirty=true;
+            spdlog::info("Shock fractured lake ice at ({:.0f}, {:.0f}), tile ({}, {})",hit.point.x,hit.point.y,hit.tile.x,hit.tile.y);
+        }
+    }
+    Hit refContact(RE::TESObjectREFR* ref,const RE::NiPoint3* actorPoint=nullptr) {
+        if(!owned(ref)) return {};
+        const auto centerPos=ref->GetPosition();
+        const int span=std::clamp(int(std::lround(ref->GetScale()*2.f)),1,16);
+        const float offset=(span-1)*spacing*.5f;
+        Patch patch{{axis(centerPos.x-offset),axis(centerPos.y-offset)},span};
+        RE::NiPoint3 point=actorPoint ? *actorPoint : centerPos;
+        const auto tile=projectileTile(patch,point);
+        if(!tile) return {};
+        return {keyOf(ref),point,patch,*tile};
+    }
+    template <class F> void defer(F callback) {
+        auto epoch=generation.load();
+        if(auto* tasks=SKSE::GetTaskInterface(); running && tasks)
+            tasks->AddTask([epoch,callback]{ if(running && generation==epoch) callback(); });
+    }
+    void warmSpot(Hit hit,unsigned source,double seconds) {
+        auto* edge=lake_edges::find(currentWorld,hit.tile);
+        if(edge && !edge->covers(hit.tile,hit.point.x,hit.point.y)) return;
+        auto w=worlds.find(currentWorld);
+        if(w==worlds.end() || !w->second.frozen.contains(hit.tile)) return;
+        const auto when=hour();
+        {
+            std::scoped_lock guard(damageMutex);
+            if(open(w->second.damage,hit.tile,when)) return;
+        }
+        auto& focus=flameHeat[std::min<std::size_t>(source,flameHeat.size()-1)];
+        const auto count=focus.sample(hit,seconds);
+        if(!count) return;
+        static unsigned samplesLogged{};
+        if(samplesLogged<24) {
+            ++samplesLogged;
+            spdlog::info("Flame projectile contact ({:.0f}, {:.0f}, {:.0f}), tile ({}, {}), local heat {}/{}",
+                hit.point.x,hit.point.y,hit.point.z,hit.tile.x,hit.tile.y,count,focus.samples.size());
+        }
+        if(count!=focus.samples.size()) return;
+        // Prefer the latest observed contact with a little solid clearance inside
+        // the authored hole. Near a tile edge an earlier sample in the same
+        // heated footprint may fit better. Never slide or clamp a world point.
+        const Hit* best=nullptr;
+        lake_holes::MeltSite site;
+        for(auto it=focus.samples.rbegin();it!=focus.samples.rend();++it) {
+            {
+                std::scoped_lock guard(damageMutex);
+                if(open(w->second.damage,it->tile,when)) continue;
+            }
+            const auto match=lake_holes::meltSite(lake_edges::find(currentWorld,it->tile),it->tile,it->point.x,it->point.y);
+            if(match.clearance>site.clearance) {site=match; best=&*it;}
+            if(site.clearance>=6.f) break;
+        }
+        if(best) impact(*best,1.f,"flame projectile contact",true,site.bin);
+    }
+
+    // Match Projectile::AddImpact. Snow Deformation and other listeners may
+    // already observe this slot; each class forwards to its own predecessor.
+    Hit beamEndpoint(RE::NiPoint3 start,RE::NiPoint3 end,RE::ObjectRefHandle shooter) {
+        if(!lake_melee::finite(start) || !lake_melee::finite(end)) return {};
+        auto direction=end-start;
+        const float length=direction.Unitize();
+        if(!std::isfinite(length) || length<3.f) return {};
+        const auto scale=RE::bhkWorld::GetWorldScale();
+        RE::bhkPickData pick{};
+        pick.rayInput.from=start*scale;
+        pick.rayInput.to=(end+direction*3.f)*scale;
+        pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kProjectile);
+        auto caster=shooter.get();
+        auto* actor=caster ? caster->As<RE::Actor>() : nullptr;
+        if(auto* controller=actor ? actor->GetCharController() : nullptr) {
+            RE::CFilter self{};
+            controller->GetCollisionFilterInfo(self);
+            pick.rayInput.filterInfo.SetSystemGroup(self.GetSystemGroup());
+        }
+        RE::TES::GetSingleton()->Pick(pick);
+        if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
+        if(!lake_shock::endpointMatches(length,pick.rayOutput.hitFraction)) return {};
+        const auto point=start+direction*((length+3.f)*pick.rayOutput.hitFraction);
+        return refContact(RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable),&point);
+    }
+    bool acceptShockSample(RE::FormID world,Tile tile,double seconds,bool endpointOnly=false) {
+        static std::mutex lock;
+        static std::array<lake_shock::Contacts,2> arrivals;
+        std::scoped_lock guard(lock);
+        return arrivals[endpointOnly].admit(world,generation.load(),tile,seconds);
+    }
+    template<class T> struct SpellContact {
+        using Callback=void(RE::Projectile*,RE::TESObjectREFR*,const RE::NiPoint3&,const RE::NiPoint3&,
+                            RE::hkpCollidable*,std::int32_t,std::uint32_t);
+        static inline REL::Relocation<Callback*> previous;
+
+        static void handle(RE::Projectile* projectile,RE::TESObjectREFR* ref,const RE::NiPoint3& point,
+                           const RE::NiPoint3& velocity,RE::hkpCollidable* body,std::int32_t a6,std::uint32_t a7) {
+            if(running && projectile) {
+                const auto& data=projectile->GetProjectileRuntimeData();
+                auto* pc=RE::PlayerCharacter::GetSingleton();
+                auto caster=data.shooter.get();
+                const auto* magic=data.spell;
+                if(!magic && data.weaponSource && data.weaponSource->IsStaff()) magic=data.weaponSource->formEnchanting;
+                const auto element=projectileElement(*projectile,magic);
+                if(caster && (element==Element::shock || (element==Element::fire && pc && caster.get()==pc))) {
+                    auto* bodyRef=body ? RE::TESHavokUtilities::FindCollidableRef(*body) : nullptr;
+                    // Unknown scenery or a body/target mismatch obstructs shock.
+                    auto* target=element==Element::shock && body ? bodyRef : (ref ? ref : bodyRef);
+                    const auto hit=refContact(target,&point);
+                    const auto* world=hit.id ? target->GetWorldspace() : projectile->GetWorldspace();
+                    const bool stream=magic && magic->GetCastingType()==RE::MagicSystem::CastingType::kConcentration;
+                    const double seconds=std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+                    if(world && hit.id && (element==Element::fire || (!ref || ref==target))) {
+                        const auto worldID=world->GetFormID();
+                        const auto source=static_cast<unsigned>(data.castingSource);
+                        if(element==Element::fire) {
+                            defer([hit,worldID,stream,source,seconds] {
+                                if(currentWorld!=worldID) return;
+                                if(stream) warmSpot(hit,source,seconds);
+                                else impact(hit,.83f,"fire projectile contact",true);
+                            });
+                        } else if((stream || data.impacts.empty()) && acceptShockSample(worldID,hit.tile,seconds))
+                            defer([hit,worldID] { if(currentWorld==worldID) shockContact(hit); });
+                    } else if constexpr(std::is_same_v<T,RE::BeamProjectile>) {
+                        // Some beam impacts supply only an endpoint. Trace the actual
+                        // discharge segment, never a fresh aim ray or nearby floor.
+                        if(element==Element::shock && world && !ref && !body && (stream || data.impacts.empty()) &&
+                           lake_melee::finite(point) && acceptShockSample(world->GetFormID(),{axis(point.x),axis(point.y)},seconds,true)) {
+                            defer([start=projectile->GetPosition(),point,shooter=data.shooter,worldID=world->GetFormID()] {
+                                if(currentWorld==worldID) shockContact(beamEndpoint(start,point,shooter));
+                            });
+                        }
+                    }
+                }
+            }
+            previous(projectile,ref,point,velocity,body,a6,a7);
+        }
+        static void install() {
+            REL::Relocation<std::uintptr_t> table{T::VTABLE[0]};
+            previous=table.write_vfunc(FROZEN_LAKES_EDITION(0xBD, lake_build::projectileImpact),handle);
+        }
+    };
+    struct ShockRune {
+        static inline std::unordered_set<const RE::BGSExplosion*> detonations;
+        using Callback=void(RE::Explosion*);
+        static inline REL::Relocation<Callback*> previous;
+        static void handle(RE::Explosion* blast) {
+            previous(blast);
+            if(!running || !blast) return;
+            auto* object=blast->GetBaseObject();
+            auto* base=object ? object->As<RE::BGSExplosion>() : nullptr;
+            if(!detonations.contains(base)) return;
+            auto* space=blast->GetWorldspace();
+            if(!space) return;
+            const auto& data=blast->GetExplosionRuntimeData();
+            const float radius=data.radius>0.f ? data.radius : base->data.radius;
+            defer([world=space->GetFormID(),origin=blast->GetPosition(),radius]{
+                if(currentWorld!=world || live.empty()) return;
+                const auto hit=lake_shock::runeSurface(origin,radius,[](auto start,auto end)->Hit{
+                    auto* tes=RE::TES::GetSingleton();
+                    if(!tes) return {};
+                    RE::bhkPickData pick{};
+                    const float scale=RE::bhkWorld::GetWorldScale();
+                    pick.rayInput.from=start*scale;
+                    pick.rayInput.to=end*scale;
+                    pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kProjectile);
+                    tes->Pick(pick);
+                    if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
+                    const auto point=start+(end-start)*pick.rayOutput.hitFraction;
+                    return refContact(RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable),&point);
+                });
+                shockContact(hit);
+            });
+        }
+        static void install() {
+            auto* data=RE::TESDataHandler::GetSingleton();
+            if(!data) return;
+            for(const auto* effect:data->GetFormArray<RE::EffectSetting>()) {
+                if(!effect || !effect->HasKeywordString("MagicRune") ||
+                   (!effect->HasKeywordString("MagicDamageShock") && effect->data.resistVariable!=RE::ActorValue::kResistShock)) continue;
+                const auto* projectile=effect->data.projectileBase;
+                if(projectile && projectile->data.explosionType &&
+                   projectile->data.flags.any(RE::BGSProjectileData::BGSProjectileFlags::kExplosionAltTrigger))
+                    detonations.insert(projectile->data.explosionType);
+            }
+            if(!detonations.empty()) {
+                REL::Relocation<std::uintptr_t> table{RE::VTABLE_Explosion[0]};
+                previous=table.write_vfunc(FROZEN_LAKES_EDITION(0xA2, lake_build::explosionInitialize),handle);
+            }
+        }
+    };
+    struct ArrowContact {
+        using Callback=void(RE::ArrowProjectile*,RE::TESObjectREFR*,const RE::NiPoint3&,const RE::NiPoint3&,
+                            RE::hkpCollidable*,std::int32_t,std::uint32_t);
+        static inline REL::Relocation<Callback*> previous;
+        static void handle(RE::ArrowProjectile* arrow,RE::TESObjectREFR* ref,const RE::NiPoint3& point,
+                           const RE::NiPoint3& velocity,RE::hkpCollidable* body,std::int32_t a,std::uint32_t b) {
+            if(running && arrow) {
+                const auto& data=arrow->GetProjectileRuntimeData();
+                auto* pc=RE::PlayerCharacter::GetSingleton();
+                if(pc && data.shooter.get().get()==pc) {
+                    auto* target=lake_ammo::target(ref,body ? RE::TESHavokUtilities::FindCollidableRef(*body) : nullptr);
+                    const Hit hit=refContact(target,&point);
+                    if(const auto* space=hit.id ? target->GetWorldspace() : nullptr) {
+                        const auto handle=arrow->GetHandle();
+                        const bool bolt=data.ammoSource && data.ammoSource->IsBolt();
+                        const auto* enchantment=arrow->GetArrowRuntimeData().enchantItem;
+                        const auto* base=arrow->GetProjectileBase();
+                        using Flags=RE::BGSProjectileData::BGSProjectileFlags;
+                        const auto* explosion=base && base->data.flags.any(Flags::kExplosion) &&
+                            !base->data.flags.any(Flags::kExplosionAltTrigger) ? base->data.explosionType : nullptr;
+                        const auto* payload=explosion ? explosion->formEnchanting : nullptr;
+                        const bool fire=hasFireEffect(enchantment) || hasFireEffect(payload);
+                        const bool shock=hasShockEffect(enchantment) || hasShockEffect(payload);
+                        defer([hit,world=space->GetFormID(),handle,bolt,fire,shock]{
+                            if(currentWorld!=world) return;
+                            Hit current=hit;
+                            if(!solidContact(current)) {
+                                // A cracked or subdivided patch can replace the hit reference
+                                // between AddImpact and the game-thread callback.
+                                current={};
+                                for(const auto& [patch,active]:live) {
+                                    if(!covers(patch,hit.tile) || std::abs(active.surface-hit.point.z)>24.f) continue;
+                                    const Hit replacement{active.id,hit.point,patch,hit.tile};
+                                    if(solidContact(replacement)) { current=replacement; break; }
+                                }
+                            }
+                            if(!current.id) return;
+                            const double seconds=std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+                            if(!arrowHits.accept(handle.native_handle(),handle,seconds,[](const auto& h){return bool(h.get());})) return;
+                            const char* cause=fire ? (bolt?"fire bolt":"fire arrow") :
+                                              shock ? (bolt?"shock bolt":"shock arrow") : (bolt?"crossbow bolt":"arrow");
+                            meleeHit(current,false,cause,fire);
+                        });
+                    }
+                }
+            }
+            previous(arrow,ref,point,velocity,body,a,b);
+        }
+        static void install() {
+            REL::Relocation<std::uintptr_t> table{RE::VTABLE_ArrowProjectile[0]};
+            previous=table.write_vfunc(FROZEN_LAKES_EDITION(0xBD, lake_build::projectileImpact),handle);
+        }
+    };
+#ifdef FROZEN_LAKES_VR_ONLY
+    Hit aimedContact(RefKey target,float reach,const RE::NiPoint3* strikingHand=nullptr,
+                     const RE::NiAVObject* magicNode=nullptr) {
+#else
+    Hit aimedContact(RefKey target,float reach,const RE::NiPoint3* strikingHand=nullptr) {
+#endif
+        auto* pc=RE::PlayerCharacter::GetSingleton();
+        if(!pc || (!target && !strikingHand) || (target && !byRef.contains(target)) || !std::isfinite(reach) || reach<=0.f) return {};
+        RE::NiPoint3 from,dir;
+#ifdef FROZEN_LAKES_VR_ONLY
+        if constexpr (lake_build::vr) {
+            // Only the confirmed spell target may use a controller ray. Melee
+            // always uses the physical weapon sweep in the headset.
+            if(!magicNode || !target || strikingHand) return {};
+            from=magicNode->world.translate;
+            dir=magicNode->world.rotate*RE::NiPoint3{0.f,1.f,0.f};
+        } else {
+#endif
+        pc->GetEyeVector(from,dir,false);
+        if(auto* cam=RE::Main::WorldRootCamera()) {
+            RE::NiPoint3 eye,forward;
+            if(cam->WindowPointToRay(1,1,eye,forward,2.f,2.f) && forward.Unitize()>.01f) dir=forward;
+#ifdef FROZEN_LAKES_VR_ONLY
+        }
+#endif
+        }
+        if(!lake_melee::finite(from) || !lake_melee::finite(dir) || dir.Unitize()<.01f) return {};
+        static unsigned attempts{};
+        if(strikingHand) {
+            if(dir.z>-.60f) return {};
+            reach=lake_melee::reticleSearchDistance(reach,(from-*strikingHand).Length());
+            if(reach<=0.f) return {};
+        }
+        const bool trace=strikingHand && attempts++<12;
+        if(trace) spdlog::info("Combat contact sample eye ({:.1f},{:.1f},{:.1f}), direction ({:.2f},{:.2f},{:.2f}), reach {:.1f}",from.x,from.y,from.z,dir.x,dir.y,dir.z,reach);
+        const float scale=RE::bhkWorld::GetWorldScale();
+        RE::bhkPickData pick{};
+        pick.rayInput.from=from*scale; pick.rayInput.to=(from+dir*reach)*scale;
+        pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kProjectile);
+        if(auto* cc=pc->GetCharController()) {
+            RE::CFilter self{}; cc->GetCollisionFilterInfo(self);
+            pick.rayInput.filterInfo.SetSystemGroup(self.GetSystemGroup());
+        }
+        RE::TES::GetSingleton()->Pick(pick);
+        if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
+        auto* ref=RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable);
+        if(trace) spdlog::info("Combat eye ray first ref {:08X}, distance {:.1f}",ref?ref->GetFormID():0,reach*pick.rayOutput.hitFraction);
+        if(!ref || (target && keyOf(ref)!=target)) return {};
+        const auto point=from+dir*(reach*pick.rayOutput.hitFraction);
+        return refContact(ref,&point);
+    }
+    void touchFire(RefKey target,RE::FormID source) {
+        auto* spell=RE::TESForm::LookupByID<RE::MagicItem>(source);
+        if(!fireSpell(spell) ||
+           spell->GetCastingType()==RE::MagicSystem::CastingType::kConcentration ||
+           std::ranges::any_of(spell->effects,[](const auto* e){return e && e->baseEffect && e->baseEffect->data.projectileBase;})) return;
+#ifdef FROZEN_LAKES_VR_ONLY
+        const float reach=spell->GetDelivery()==RE::MagicSystem::Delivery::kTouch ? 185.f : 1800.f;
+        if constexpr (lake_build::vr) {
+            auto* pc=RE::PlayerCharacter::GetSingleton();
+            if(!pc) return;
+            for(const auto hand:{RE::MagicSystem::CastingSource::kLeftHand,RE::MagicSystem::CastingSource::kRightHand}) {
+                auto* caster=pc->GetMagicCaster(hand);
+                if(!caster || (caster->currentSpell!=spell && pc->GetEquippedObject(hand==RE::MagicSystem::CastingSource::kLeftHand)!=spell)) continue;
+                const auto hit=aimedContact(target,reach,nullptr,caster->GetMagicNode());
+                if(solidContact(hit)) { impact(hit,.83f,"direct fire contact",true); break; }
+            }
+        } else {
+            const auto hit=aimedContact(target,reach);
+            if(solidContact(hit)) impact(hit,.83f,"direct fire contact",true);
+        }
+#else
+        const auto hit=aimedContact(target,spell->GetDelivery()==RE::MagicSystem::Delivery::kTouch ? 185.f : 1800.f);
+        if(solidContact(hit)) impact(hit,.83f,"direct fire contact",true);
+#endif
+    }
+    std::array<std::atomic_uint64_t,4> otherMeleeHits{};
+    std::atomic_uint nextMeleeEvent{};
+    std::atomic_bool lastSwingLeft{};
+    std::array<std::atomic_uint64_t,2> handSwings{};
+    std::uint64_t hitClock() {
+        return static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
+    }
+    struct EngineMeleeHit { RefKey target{}; RE::FormID source{}; unsigned epoch{}; bool power{},bash{}; std::uint64_t at{}; };
+    std::mutex engineMeleeMutex;
+    EngineMeleeHit engineMelee;
+    void queueMeleeSample(std::uint64_t signal);
+    struct Inputs final : RE::BSTEventSink<RE::TESHitEvent>,RE::BSTEventSink<SKSE::ActionEvent> {
+        RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e,RE::BSTEventSource<RE::TESHitEvent>*) override {
+            auto* pc=RE::PlayerCharacter::GetSingleton();
+            if(running && e && pc && e->cause.get()==pc && e->target && !e->projectile) {
+                if(owned(e->target.get())) {
+                    if(auto* spell=RE::TESForm::LookupByID<RE::MagicItem>(e->source); fireSpell(spell))
+                        defer([ref=keyOf(e->target.get()),src=e->source]{touchFire(ref,src);});
+                    else {
+                        const auto* source=e->source ? RE::TESForm::LookupByID(e->source) : nullptr;
+                        const bool bash=e->flags.any(RE::TESHitEvent::Flag::kBashAttack);
+                        if((!e->source || source) && lake_melee::physical(lake_melee::heldKind(source),bash)) {
+                            std::scoped_lock lock(engineMeleeMutex);
+                            engineMelee={keyOf(e->target.get()),e->source,generation.load(),
+                                e->flags.any(RE::TESHitEvent::Flag::kPowerAttack),bash,hitClock()};
+                        }
+                    }
+                } else {
+                    const auto* weapon=RE::TESForm::LookupByID<RE::TESObjectWEAP>(e->source);
+                    if(!e->source || (weapon && weapon->IsMelee()) || e->flags.any(RE::TESHitEvent::Flag::kBashAttack))
+                        otherMeleeHits[nextMeleeEvent.fetch_add(1)%otherMeleeHits.size()]=hitClock();
+                }
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        RE::BSEventNotifyControl ProcessEvent(const SKSE::ActionEvent* e,RE::BSTEventSource<SKSE::ActionEvent>*) override {
+            if(e && e->actor==RE::PlayerCharacter::GetSingleton() && e->type==SKSE::ActionEvent::Type::kWeaponSwing) {
+                const bool left=e->slot==SKSE::ActionEvent::Slot::kLeft;
+                const auto signal=hitClock();
+                lastSwingLeft=left; handSwings[left ? 1 : 0]=signal;
+                queueMeleeSample(signal);
+                static std::atomic_uint reports{};
+                if(reports.fetch_add(1)<8) spdlog::info("Melee swing animation ({})",left?"left":"right");
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    } inputs;
+    struct MeleeFrame {
+        using State=RE::ATTACK_STATE_ENUM;
+        using Fn=void(RE::PlayerCharacter*,float);
+        static inline REL::Relocation<Fn*> previous;
+        std::array<lake_melee::Hand,2> hands;
+        lake_melee::Window window;
+        std::optional<Hit> candidate;
+        RE::FormID world{};
+        unsigned epoch{};
+        std::array<std::uint64_t,2> sampled{};
+        std::uint64_t began{},lastSignal{},spentSignal{},lastTick{},settleAfter{};
+        static constexpr auto poseRetryTime=std::chrono::milliseconds(350);
+        State lastState{State::kNone};
+        bool power{},firstPerson{};
+        bool nearIce(const RE::NiPoint3& feet) const {
+            const auto w=worlds.find(currentWorld);
+            if(w==worlds.end()) return false;
+            const Tile t{axis(feet.x),axis(feet.y)};
+            for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+                const auto h=w->second.frozen.find({t.x+x,t.y+y});
+                if(h!=w->second.frozen.end() && std::abs(h->second-feet.z)<420) return true;
+            }
+            return false;
+        }
+        void sweep(RE::PlayerCharacter* pc,const lake_melee::Hand& hand,bool continuous) {
+            const auto feet=pc->GetPosition();
+            RE::CFilter filter{};
+            // The projectile collision mask includes actors, static scenery and terrain.
+            filter.SetCollisionLayer(RE::COL_LAYER::kProjectile);
+            if(auto* cc=pc->GetCharController()) {
+                RE::CFilter playerFilter{};
+                cc->GetCollisionFilterInfo(playerFilter);
+                filter.SetSystemGroup(playerFilter.GetSystemGroup());
+            }
+            const float scale=RE::bhkWorld::GetWorldScale();
+            lake_melee::FirstContact<Hit> first;
+            const auto pickSegment=[&](const auto& from,const auto& to,const auto& delta) {
+                RE::bhkPickData pick{};
+                pick.rayInput.from=from*scale; pick.rayInput.to=to*scale;
+                pick.rayInput.filterInfo=filter;
+                RE::TES::GetSingleton()->Pick(pick);
+                if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return;
+                auto* ref=RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable);
+                const float time=pick.rayOutput.hitFraction;
+                const auto point=from+delta*time;
+                const auto hit=refContact(ref,&point);
+                first.consider(time,solidContact(hit) ? std::optional(hit) : std::nullopt);
+            };
+            if(continuous) for(std::size_t i=0;i<hand.now.size();++i)
+                lake_melee::traceSegment(hand.previous[i],hand.now[i],feet,pickSegment);
+            if(first.solid && !first.ice) { window.accept(true); candidate.reset(); return; }
+            auto* grip=hand.grip.get();
+            if(!grip || !lake_melee::finite(grip->world.translate)) return;
+            const auto from=grip->world.translate;
+            if(!first.ice) {
+                // On the first active sample (or a dropped frame), the striking
+                // end may already be inside the slab. Trace the actual posed
+                // weapon from its grip only where an extremity reached mapped ice.
+                const auto& frozen=worlds.at(currentWorld).frozen;
+                for(auto tip:hand.now) {
+                    if(!lake_melee::finite(tip)) continue;
+                    const auto water=frozen.find({axis(tip.x),axis(tip.y)});
+                    if(water==frozen.end()) continue;
+                    const float surface=surface_z(water->second);
+                    lake_melee::tracePosedExtremity(from,tip,surface,feet,pickSegment);
+                }
+                if(first.ice && window.accept(true)) candidate=first.ice;
+                else if(first.solid && !first.ice) {window.accept(true); candidate.reset();}
+                return;
+            }
+            if(first.ice) {
+                // A visible first-person model can clip through nearby scenery.
+                // Confirm the actual grip can reach this exact entry point without
+                // crossing a rock, actor, shoreline or another intervening body.
+                auto span=first.ice->point-from;
+                if(!lake_melee::finite(from) || !lake_melee::finite(span) || span.SqrLength()>512.f*512.f) return;
+                if(span.SqrLength()>.01f) {
+                    RE::bhkPickData obstruction{};
+                    obstruction.rayInput.from=from*scale; obstruction.rayInput.to=first.ice->point*scale;
+                    obstruction.rayInput.filterInfo=filter;
+                    RE::TES::GetSingleton()->Pick(obstruction);
+                    if(!obstruction.pickFailed && obstruction.rayOutput.HasHit() && obstruction.rayOutput.rootCollidable) {
+                        auto* firstRef=RE::TESHavokUtilities::FindCollidableRef(*obstruction.rayOutput.rootCollidable);
+                        if(!firstRef || keyOf(firstRef)!=first.ice->id ||
+                           span.SqrLength()*std::pow(1.f-obstruction.rayOutput.hitFraction,2.f)>1.f) return;
+                    }
+                }
+                if(window.accept(true)) candidate=first.ice;
+            }
+        }
+        void nativeContact(RE::PlayerCharacter* pc,const EngineMeleeHit& event,RE::TESForm* held,bool bash) {
+            const auto* source=event.source ? RE::TESForm::LookupByID(event.source) : nullptr;
+            const auto kind=lake_melee::heldKind(held);
+            if((event.source && !source) || !lake_melee::nativeMatches(kind,lake_melee::heldKind(source),
+                held && held==source,!event.source,source && source==pc->GetEquippedObject(false),bash,event.bash)) return;
+            // TESHitEvent confirms which object the weapon actually struck but
+            // carries no contact position. Recover a point only if the nearest
+            // physical surface along the aim ray is that same reference in reach.
+            auto* settings=RE::GameSettingCollection::GetSingleton();
+            auto* distance=settings ? settings->GetSetting("fCombatDistance") : nullptr;
+            const float unit=distance ? distance->GetFloat() : 141.f;
+            float reach=unit;
+            if(kind==lake_melee::Held::fist) {
+                if(const auto* race=pc->GetRace();race && race->data.unarmedReach>0.f) {
+                    const float arm=race->data.unarmedReach;
+                    reach=arm<=3.f ? arm*unit : arm;
+                }
+            } else if(auto* weapon=held->As<RE::TESObjectWEAP>();weapon && weapon->IsMelee()) reach*=weapon->GetReach();
+            const auto h=aimedContact(event.target,std::clamp(reach,16.f,384.f));
+            if(solidContact(h) && window.accept(true)) candidate=h;
+        }
+        void finish(std::uint64_t until) {
+            const bool blocked=std::ranges::any_of(otherMeleeHits,[&](const auto& event){
+                const auto time=event.load(); return time>=began && time<until;
+            });
+            if(candidate && !blocked) meleeHit(*candidate,power);
+            candidate.reset();
+            settleAfter=0;
+        }
+        void strikeSurface(RE::PlayerCharacter* pc,RE::TESForm* held,const lake_melee::Hand& hand,bool left) {
+            auto* weapon=held ? held->As<RE::TESObjectWEAP>() : nullptr;
+            if(!weapon || !weapon->IsMelee()) return;
+            auto* settings=RE::GameSettingCollection::GetSingleton();
+            auto* distance=settings ? settings->GetSetting("fCombatDistance") : nullptr;
+            const float reach=std::clamp(weapon->GetReach()*(distance ? distance->GetFloat() : 141.f),16.f,256.f);
+            auto* palm=hand.grip.get();
+            if(!palm) {
+                static const RE::BSFixedString rightPalm("NPC R Hand [RHnd]"), leftPalm("NPC L Hand [LHnd]");
+                if(auto* tree=pc->Get3D(firstPerson)) palm=tree->GetObjectByName(left ? leftPalm : rightPalm);
+            }
+            if(!palm) return;
+            const auto from=palm->world.translate;
+            if(!lake_melee::finite(from)) return;
+            // Find the first body under the reticle; both reach and the
+            // second obstruction check are measured from the actual hand.
+            const auto hit=aimedContact(0,reach,&from);
+            if(!solidContact(hit)) return;
+            auto span=hit.point-from;
+            static unsigned palmReports{};
+            if(palmReports++<12) spdlog::info("Combat hand position ({:.1f},{:.1f},{:.1f}), distance {:.1f}, impact handle {:08X}",from.x,from.y,from.z,span.Length(),hit.id);
+            if(!lake_melee::finite(span) || from.z<=hit.point.z || !lake_melee::withinWeaponReach(span.SqrLength(),reach)) return;
+            const auto end=hit.point+span*(2.f/span.Length());
+            const float scale=RE::bhkWorld::GetWorldScale();
+            RE::bhkPickData pick{};
+            pick.rayInput.from=from*scale;
+            pick.rayInput.to=end*scale;
+            pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kProjectile);
+            if(auto* cc=pc->GetCharController()) {
+                RE::CFilter self{}; cc->GetCollisionFilterInfo(self);
+                pick.rayInput.filterInfo.SetSystemGroup(self.GetSystemGroup());
+            }
+            RE::TES::GetSingleton()->Pick(pick);
+            if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return;
+            auto* actual=RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable);
+            if(!actual || keyOf(actual)!=hit.id) return;
+            const auto contact=from+(end-from)*pick.rayOutput.hitFraction;
+            if(contact.GetSquaredDistance(hit.point)>3.f*3.f || !window.accept(true)) return;
+            candidate=hit;
+            settleAfter=GetTickCount64()+140; // Let the native actor hit from this swing arrive.
+            static unsigned reports{};
+            if(reports++<8) spdlog::info("Melee strike reached ice via verified combat contact, weapon {:08X}, reach {:.1f}",weapon->GetFormID(),reach);
+        }
+        void tick(RE::PlayerCharacter* pc,std::uint64_t frameStart,bool gameTask=false) {
+            auto* main=RE::Main::GetSingleton();
+            if(!gameTask && (!main || main->threadID!=GetCurrentThreadId())) return;
+            auto* ui=RE::UI::GetSingleton();
+            auto* camera=RE::PlayerCamera::GetSingleton();
+            const auto now=GetTickCount64();
+            lastTick=now;
+            const auto serial=generation.load();
+            EngineMeleeHit native;
+            {
+                std::scoped_lock lock(engineMeleeMutex);
+                native=std::exchange(engineMelee,EngineMeleeHit{});
+            }
+            auto* ws=pc->GetWorldspace();
+            if(!running || live.empty() || !ws || currentWorld!=ws->GetFormID() || !camera || !ui ||
+                ui->GameIsPaused() || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+                epoch!=serial || world!=currentWorld || firstPerson!=camera->IsInFirstPerson()) {
+                if(hands[0].root || hands[1].root || window.active || candidate) *this={};
+                epoch=serial; world=currentWorld; firstPerson=camera && camera->IsInFirstPerson();
+                return;
+            }
+            const auto state=pc->AsActorState()->GetAttackState();
+            const auto maxEventAge=std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(180)).count();
+            const auto signal=std::max(handSwings[0].load(),handSwings[1].load());
+            const auto stamp=hitClock();
+            const bool signaled=signal && stamp>=signal && stamp-signal<=maxEventAge;
+            const bool freshSignal=signaled && signal!=lastSignal;
+            if(freshSignal) lastSignal=signal;
+            const bool newSwing=state==State::kSwing && (lastState==State::kHit || lastState==State::kFollowThrough);
+            const bool hasNative=native.target && native.epoch==serial && hitClock()-native.at<=maxEventAge &&
+                                 native.at>=(window.active && !newSwing ? began : frameStart);
+            const bool active=window.contactPhase(signaled || state==State::kSwing || state==State::kHit || state==State::kBash,
+                state==State::kFollowThrough,hasNative);
+            // The engine had one full player update to emit its target hit event.
+            // Keep the swing spent after dispatch even during a long power follow-through.
+            if(candidate && (!settleAfter || now>=settleAfter || newSwing)) {
+                if(hasNative && !newSwing && native.target==candidate->id) power|=native.power;
+                finish(newSwing ? frameStart : std::numeric_limits<std::uint64_t>::max());
+            }
+            std::array<RE::TESForm*,2> equipment{pc->GetEquippedObject(false),pc->GetEquippedObject(true)};
+            using lake_melee::Held;
+            const auto right=lake_melee::heldKind(equipment[0]);
+            if(!equipment[1] && right!=Held::twoHand && right!=Held::bow && right!=Held::crossbow) {
+                const auto& biped=pc->GetBiped(firstPerson);
+                if(biped) {
+                    const auto& part=biped->objects[RE::BIPED_OBJECTS::kShield];
+                    if(part.partClone && lake_melee::heldKind(part.item)==Held::shield) equipment[1]=part.item;
+                }
+            }
+            const auto offHand=lake_melee::heldKind(equipment[1]);
+            const auto sample=[&](lake_melee::Mount mount,bool bash,bool strike) {
+                const unsigned slot=mount.slotLeft ? 1 : 0;
+                auto& hand=hands[slot];
+                const bool fresh=now-sampled[slot]<=250;
+                if(!fresh) {hand.previous.clear(); hand.now.clear();}
+                const bool continuous=hand.pose(pc,firstPerson,equipment[slot],mount.gripLeft,bash) && fresh;
+                sampled[slot]=now;
+                // If both weapons swing together, the second physical sweep
+                // can still veto a pending ice hit when it struck an obstacle.
+                if(strike && (!window.spent || candidate) && !hand.now.empty()) sweep(pc,hand,continuous);
+            };
+            if(!active && state!=State::kDraw) {
+                window.set(false,false);
+                if(pc->IsWeaponDrawn() && nearIce(pc->GetPosition())) {
+                    sample({false,right==Held::bow || right==Held::crossbow},true,false);
+                    sample({true,true},true,false);
+                } else hands={};
+                lastState=state; return;
+            }
+            if(!nearIce(pc->GetPosition()) || !FROZEN_LAKES_EDITION(pc->Get3D(firstPerson), lake_melee::playerTree(pc,firstPerson))) {
+                if(freshSignal) spdlog::info("Melee swing outside loaded ice or missing player 3D (near {}, root {})",
+                    nearIce(pc->GetPosition()),FROZEN_LAKES_EDITION(pc->Get3D(firstPerson), lake_melee::playerTree(pc,firstPerson))!=nullptr);
+                hands={}; window={}; candidate.reset(); lastState=state; return;
+            }
+            const auto* proc=pc->GetActorRuntimeData().currentProcess;
+            const auto* attack=proc && proc->high ? proc->high->attackData.get() : nullptr;
+            const bool bash=state==State::kBash || (hasNative && native.bash) ||
+                (attack && attack->data.flags.any(RE::AttackData::AttackFlag::kBashAttack));
+            const auto mount=lake_melee::mount(right,offHand,attack ? attack->IsLeftAttack() : lastSwingLeft.load(),bash);
+            if(active && (!window.active || newSwing)) {
+                began=freshSignal ? std::min(signal,frameStart) : frameStart;
+                power=false;
+            }
+            window.set(active,newSwing);
+            if(active) power|=(attack && attack->data.flags.any(RE::AttackData::AttackFlag::kPowerAttack)) ||
+                              pc->IsPowerAttacking() || (hasNative && native.power);
+            sample(mount,bash,active);
+            if(freshSignal) {
+                static unsigned swingReports{};
+                if(swingReports++<12) spdlog::info("Melee action state {}, form {:08X}, {} animated points, power {}, spent {}, main task {}",
+                   static_cast<int>(state),equipment[mount.slotLeft]?equipment[mount.slotLeft]->GetFormID():0,
+                   hands[mount.slotLeft].now.size(),power,window.spent,gameTask);
+            }
+            const bool paired=(right==Held::oneHand && offHand==Held::oneHand) || (right==Held::fist && offHand==Held::fist);
+            const bool otherLeft=!mount.slotLeft;
+            bool dual=false;
+            if(paired && !bash) {
+                const std::string_view event=attack && attack->event.c_str() ? attack->event.c_str() : "";
+                dual=event.find("Dual")!=event.npos || event.find("dual")!=event.npos ||
+                    (handSwings[0].load()>=began && handSwings[1].load()>=began);
+                sample({otherLeft,otherLeft},false,active && dual);
+            }
+            if(active && !window.spent && hasNative) {
+                nativeContact(pc,native,equipment[mount.slotLeft],bash);
+                if(dual && !window.spent) nativeContact(pc,native,equipment[otherLeft],false);
+            }
+            const bool following=state==State::kSwing || state==State::kHit || state==State::kFollowThrough;
+            const bool retryPose=following && signal && signal==lastSignal && signal!=spentSignal &&
+                stamp>=signal && stamp-signal<=std::chrono::duration_cast<Clock::duration>(poseRetryTime).count();
+            if(active && !window.spent && !bash && (freshSignal || retryPose || (state==State::kHit && lastState!=state)))
+                strikeSurface(pc,equipment[mount.slotLeft],hands[mount.slotLeft],mount.gripLeft);
+            if(window.spent && signal) spentSignal=signal;
+            lastState=state;
+        }
+        static MeleeFrame& instance() {static MeleeFrame tracker; return tracker;}
+        static void poll(RE::PlayerCharacter* pc) {
+            auto& tracker=instance();
+            if(GetTickCount64()-tracker.lastTick<75) return;
+            const auto signal=std::max(handSwings[0].load(),handSwings[1].load());
+            auto* cam=RE::PlayerCamera::GetSingleton();
+            if(tracker.world!=currentWorld || tracker.epoch!=generation.load() || (cam && tracker.firstPerson!=cam->IsInFirstPerson()) ||
+               tracker.candidate || (signal && hitClock()-signal<=
+                 std::chrono::duration_cast<Clock::duration>(poseRetryTime).count()))
+                tracker.tick(pc,hitClock(),true);
+        }
+        static void handle(RE::PlayerCharacter* pc,float delta) {
+            const auto frameStart=hitClock();
+            previous(pc,delta);
+            if(pc) instance().tick(pc,frameStart);
+        }
+        static void install() {
+            REL::Relocation<std::uintptr_t> table{RE::VTABLE_PlayerCharacter[0]};
+            previous=table.write_vfunc(FROZEN_LAKES_EDITION(0xAD, lake_build::actorUpdate),handle);
+        }
+    };
+    void queueMeleeSample(std::uint64_t signal) {
+        defer([signal] {
+            auto* pc=RE::PlayerCharacter::GetSingleton();
+            auto& tracker=MeleeFrame::instance();
+            if(!pc || !running || tracker.lastSignal>=signal) return;
+            tracker.tick(pc,signal,true);
+        });
+    }
+    void update() {
+        auto* pc=RE::PlayerCharacter::GetSingleton();
+        auto* ui=RE::UI::GetSingleton();
+        if(ui && ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) {
+            retiring.clear();
+            return;
+        }
+        // The optional settings overlay pauses simulation while the lake can still be drawn.
+        if (running && pc && pc->Get3D() && ui && !ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME))
+            lake_appearance::update();
+        if(!running || !tileBase || !pc || !ui || ui->GameIsPaused() ||
+           ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || !pc->Get3D() || !pc->GetParentCell()) {
+            pressure.reset();
+            airborne=false;
+            return;
+        }
+        auto* space=pc->GetWorldspace();
+        auto id=space && !pc->GetParentCell()->IsInteriorCell() ? space->GetFormID() : 0;
+        const auto pos=pc->GetPosition();
+        const Tile t{axis(pos.x),axis(pos.y)};
+        drainRetired();
+        const bool entered=id!=currentWorld;
+        if(entered) {
+            for(auto& [number,b]:basins) if(b.world==currentWorld) { b.visible.reset(); b.applied=false; }
+            clearLive(true);
+            currentWorld=id;
+            lake_edges::isolate(id,splitPatches);
+        }
+        sampleSeasons(id,t,hour(),entered);
+        auto it=worlds.find(id);
+        if(it==worlds.end()) { legacyExterior=false; return; }
+        MeleeFrame::poll(pc);
+        auto& w=it->second;
+        const auto now=Clock::now();
+        if(dirty || t!=previous || now>=refresh) publishSeasons(w,id,t);
+        distant_ice::pump();
+        // A wheel added after its cell attaches may miss the initial scan.
+        // Rediscover wheels without repeating cleanup of temporary save refs.
+        const bool scanWheels=now>=wheelScan;
+        if(lastScannedCell!=pc->GetParentCell()->GetFormID() || now>=refresh || scanWheels) {
+            if(scanWheels)wheelScan=now+std::chrono::seconds(6);
+            // A save may restore old temporary sheets even on a summer visit
+            // where no new mesh will be spawned. Inspect only mapped lake cells.
+            std::unordered_set<RE::FormID> attached;
+            RE::TES::GetSingleton()->ForEachCell([&](RE::TESObjectCELL* cell) {
+                if(!cell || !cell->IsAttached() || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=space) return;
+                const auto* coords=cell->GetCoordinates();
+                if(coords && w.lakeCells.contains({coords->cellX,coords->cellY})) {
+                    attached.insert(cell->GetFormID());
+                    checkPreviousRefs(cell,scanWheels);
+                }
+            });
+            std::erase_if(inspected,[&](RE::FormID cell){return !attached.contains(cell);});
+            lastScannedCell=pc->GetParentCell()->GetFormID();
+        }
+        if(w.heights.contains(t)) checkPreviousRefs(pc->GetParentCell());
+        const bool swimming=pc->IsSwimming();
+        if(swimmerPocket && (*swimmerPocket!=t || !swimming)) {
+            w.frozen[*swimmerPocket]=w.heights.at(*swimmerPocket);
+            swimmerPocket.reset();
+            dirty=true;
+        }
+        const auto* swimmerBank=swimming?lake_edges::find(id,t):nullptr;
+        if(swimming && w.frozen.contains(t) && (!swimmerBank || swimmerBank->covers(t,pos.x,pos.y))) {
+            std::scoped_lock guard(damageMutex);
+            const auto prior=w.damage.find(t);
+            const auto when=hour();
+            if(rescueOnEntry || (prior!=w.damage.end() && prior->second.until>0)) {
+                auto& d=w.damage[t];
+                if(rescueOnEntry) {
+                    auto* rim=lake_holes::select(id,w.frozen,w.damage,t,when);
+                    if(!rim || !rim->inside(t,pos.x,pos.y)) {
+                        const auto* edge=lake_edges::find(id,t);
+                        d.bin=lake_holes::impactBin(edge,1,t,pos.x,pos.y); d.style=1; dirty=true;
+                    }
+                }
+                if(d.until < when+.10) { d.until=when+.20; dirty=true; }
+                if(rescueOnEntry) {
+                    const auto* rim=lake_holes::select(id,w.frozen,w.damage,t,when);
+                    if(!rim || !rim->inside(t,pos.x,pos.y)) {
+                        swimmerPocket=t;
+                        w.frozen.erase(t);
+                        dirty=true;
+                    }
+                }
+            }
+        }
+        rescueOnEntry=false;
+        if(dirty || t!=previous || now>=refresh) {
+            bool restart=dirty || t!=previous || nextPatch>=wanted.size();
+            double when=hour();
+            DamageMap snapshot;
+            {
+                std::scoped_lock guard(damageMutex);
+                std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
+                snapshot=w.damage;
+            }
+            wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits);
+            desired.clear();
+            desired.insert(wanted.begin(),wanted.end());
+            std::erase_if(pending,[&](const auto& item) {
+                const auto& p=item.first;
+                const auto& a=item.second.ref;
+                const auto* rim=p.size==1?lake_holes::select(id,w.frozen,snapshot,p.first,when):nullptr;
+                const bool scar=crackedBase && p.size==1 && cracked(snapshot,p.first,when);
+                const auto* edge=p.size==1?lake_edges::find(id,p.first):nullptr;
+                if(item.second.underfoot) {
+                    if(t==p.first && w.frozen.contains(t) && !open(snapshot,t,when) &&
+                       byRef.contains(item.second.underfoot->support)) return false;
+                } else if(desired.contains(p) && rim==a.rim && scar==a.cracked && edge==a.edge) return false;
+                ++streamStats.cancelled;
+                destroy(a);
+                return true;
+            });
+            std::vector<Patch> remove;
+            visualHandoff.clear();
+            // Drop stale successors before evaluating the outgoing sheets.
+            // Otherwise a stale fine tile can satisfy its own handoff.
+            for(const auto& [p,a]:live) if(!readySupport(p)) remove.push_back(p);
+            if(!remove.empty()) restart=true;
+            for(auto p:remove) removePatch(p);
+            for(const auto& [p,a]:live)
+                if(!desired.contains(p) && mayRetire(p,wanted,snapshot,when,[](Patch n){return live.contains(n);}))
+                    visualHandoff.push_back(p);
+            std::unordered_set<Tile,TileHash> ready;
+            const Splits departing(visualHandoff.begin(),visualHandoff.end());
+            for(const auto& [p,a]:live) if(!departing.contains(p))
+                for(int y=0;y<p.size;++y) for(int x=0;x<p.size;++x) ready.insert({p.first.x+x,p.first.y+y});
+            distant_ice::update(space,w.heights,w.frozen,snapshot,t,when,ready,w.waterRefs);
+            std::erase_if(recent,[&](auto const& entry){return now-entry.second.at>std::chrono::seconds(5);});
+            std::erase_if(retry,[&](auto const& row){return row.second<=now;});
+            previous=t; dirty=false;
+            if(restart) nextPatch=0; else nextPatch=std::min(nextPatch,wanted.size());
+            refresh=now+std::chrono::seconds(2);
+        }
+        std::erase_if(visualHandoff,[&](Patch p){
+            if(!distant_ice::settled(p)) return false;
+            // The visual handoff can span updates while the player travels.
+            // Verify backing collision once more at the point of removal.
+            {
+                std::scoped_lock guard(damageMutex);
+                if(!mayRetire(p,wanted,w.damage,hour(),readySupport)) return false;
+            }
+            removePatch(p);
+            return true;
+        });
+        checkPending();
+        unsigned created=0, attempted=0;
+        double when = hour();
+        while(nextPatch<wanted.size() && created<10 && attempted<60 && pending.size()<48 && retiring.size()<384) {
+            auto p=wanted[nextPatch++];
+            if(pending.contains(p) || retry.contains(p)) continue;
+            bool scar=false;
+            const lake_holes::Rim* rim=nullptr;
+            if(p.size==1) {
+                std::scoped_lock guard(damageMutex);
+                rim=lake_holes::select(id,w.frozen,w.damage,p.first,when);
+                scar=crackedBase && cracked(w.damage,p.first,when);
+            }
+            auto active=live.find(p);
+            const auto* edge=p.size==1?lake_edges::find(id,p.first):nullptr;
+            if(active!=live.end() && active->second.cracked==scar && active->second.rim==rim && active->second.edge==edge) continue;
+            ++attempted;
+            if(spawn(p,w,space,scar,rim)) ++created;
+            else retry[p]=now+std::chrono::seconds(3);
+        }
+        updatePressure(pc,pos,now);
+        updateShore(space,now);
+    }
+    void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
+        const auto epoch=generation.load();
+        if(!running || queued.exchange(true)) return;
+        auto* tasks=SKSE::GetTaskInterface();
+        if(!tasks) { queued=false; return; }
+        tasks->AddTask([epoch]{
+            queued=false;
+            if(running && epoch==generation.load())update();
+        });
+    }
+    void save(SKSE::SerializationInterface* s) {
+        std::scoped_lock guard(damageMutex);
+        if(!s->OpenRecord(record,2)) return;
+        for(const auto& [id,w]:worlds) for(const auto& [t,d]:w.damage) {
+            SavedV2 row{{id,t.x,t.y,d.stress,d.at,d.until}};
+            packDamage(row,d);
+            if(!s->WriteRecordData(row)) return;
+        }
+        if(!basins.empty() && s->OpenRecord(seasonalRecord,1)) {
+            for(const auto& [number,b]:basins) {
+                if(b.thermal.lastHour<0) continue;
+                auto visible=b.world==currentWorld && b.visible ? *b.visible : lake_season::Mask{257,257};
+                const auto front=b.thermal.front;
+                const SavedSeason row{front.shore,front.center,b.thermal.lastHour,number,visible.shore,visible.center};
+                if(!s->WriteRecordData(row)) return;
+            }
+        }
+    }
+    void revert(SKSE::SerializationInterface*) {
+        std::scoped_lock guard(damageMutex);
+        for(auto& [id,w]:worlds) w.damage.clear();
+        for(auto& [number,b]:basins) { b.thermal={}; b.visible.reset(); b.applied=false; }
+        sampledHour=-1; lastLocalBasin=0; legacyExterior=false;
+    }
+    void load(SKSE::SerializationInterface* s) {
+        revert(s);
+        std::scoped_lock guard(damageMutex);
+        std::uint32_t type,version,len;
+        bool previousFormat=false, hasSeasons=false;
+        while(s->GetNextRecordInfo(type,version,len)) {
+            if(type==seasonalRecord) {
+                hasSeasons=true;
+                if(version!=1 || len%sizeof(SavedSeason) || len/sizeof(SavedSeason)>100000) continue;
+                for(unsigned n=0;n<len/sizeof(SavedSeason);++n) {
+                    SavedSeason row;
+                    if(s->ReadRecordData(row)!=sizeof(row)) break;
+                    const lake_season::Front front{row.shore,row.center};
+                    const lake_season::Mask visible{row.visibleShore,row.visibleCenter};
+                    auto it=basins.find(row.basin);
+                    if(it==basins.end() || !front.valid() || !std::isfinite(row.hour) || row.hour<0) continue;
+                    it->second.thermal={front,row.hour};
+                    if(visible.valid()) it->second.visible=visible;
+                }
+                continue;
+            }
+            if(type!=record || (version!=1 && version!=2)) continue;
+            previousFormat=true;
+            const auto size=version==1 ? sizeof(Saved) : sizeof(SavedV2);
+            if(len%size || len>size*1000000u) continue;
+            for(unsigned n=0;n<len/size;++n) {
+                // The first record format has no impact coordinate. An open hole
+                // becomes a centered fracture with the original expiry.
+                SavedV2 restored{};
+                if(s->ReadRecordData(&restored,static_cast<std::uint32_t>(size))!=size) break;
+                const auto& row=restored.base;
+                RE::FormID id{};
+                if(!s->ResolveFormID(row.world,id) || !worlds.contains(id) || !valid(row) ||
+                   restored.bin>8 || restored.style>1) continue;
+                Tile t{row.x,row.y};
+                if(worlds.at(id).heights.contains(t)) worlds.at(id).damage[t]=restoreDamage(restored);
+            }
+        }
+        // Saves without basin records displayed fully frozen lakes.
+        // Preserve that surface until the lake leaves view.
+        legacyExterior=previousFormat && !hasSeasons;
+    }
+    void message(SKSE::MessagingInterface::Message* m) {
+        using MI=SKSE::MessagingInterface;
+        if(m->type!=MI::kDataLoaded && !ownsSurfaces) return;
+        switch(m->type) {
+        case MI::kDataLoaded: {
+            // GetPluginInfo was appended to the SKSE interface in 2.0.18.
+            const bool canQueryPluginInfo=loader->SKSEVersion()>=REL::Version(2,0,18,0).pack();
+            if(GetModuleHandleW(L"SnowrimLakes.dll") || GetModuleHandleW(L"IceNG.dll") ||
+               (canQueryPluginInfo && (loader->GetPluginInfo("Snowrim Lakes") || loader->GetPluginInfo("Ice NG")))) {
+                spdlog::info("Another installed lake runtime owns ice in this session; Frozen Lakes is inactive.");
+                return;
+            }
+            loadMap();
+            if(!tileBase || worlds.empty()) return;
+            lake_settings::init();
+            lake_appearance::update();
+            lake_providers::init();
+            ownsSurfaces=true;
+            auto* s=SKSE::GetSerializationInterface();
+            s->SetUniqueID(saveID); s->SetSaveCallback(save); s->SetLoadCallback(load); s->SetRevertCallback(revert);
+#ifdef FROZEN_LAKES_VR_ONLY
+            // The desktop SSR-mask flag has no established stereo equivalent.
+            if constexpr (!lake_build::vr) lake_lighting::install();
+#else
+            lake_lighting::install();
+#endif
+            SpellContact<RE::FlameProjectile>::install();
+            SpellContact<RE::ConeProjectile>::install();
+            SpellContact<RE::BeamProjectile>::install();
+            SpellContact<RE::MissileProjectile>::install();
+            SpellContact<RE::GrenadeProjectile>::install();
+            SpellContact<RE::BarrierProjectile>::install();
+            RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESHitEvent>(&inputs);
+            MeleeFrame::install();
+            ArrowContact::install();
+            ShockRune::install();
+            if(auto* actions=SKSE::GetActionEventSource()) actions->AddEventSink(&inputs);
+            timer=CreateThreadpoolTimer(queueTick,nullptr,nullptr);
+            if(timer) {
+                LARGE_INTEGER due{}; due.QuadPart=-2500000;
+                FILETIME delay{due.LowPart,static_cast<DWORD>(due.HighPart)};
+                // Direct exterior starts can bypass the normal new-game message.
+                // update() waits for an actual playable world before streaming.
+                running=true;
+                SetThreadpoolTimer(timer,&delay,160,30);
+            }
+            break;
+        }
+        case MI::kPreLoadGame: running=false; ++generation; clearLive(false); break;
+        case MI::kNewGame: ++generation; clearLive(false); revert(nullptr); running=true; break;
+        case MI::kPostLoadGame: running=m->data!=nullptr; dirty=true; break;
+        }
+    }
+}
+namespace {
+#ifdef FROZEN_LAKES_VR_ONLY
+    constexpr REL::Version pluginVersion{1,0,4,0};
+#else
+    constexpr REL::Version pluginVersion{1,0,3,0};
+#endif
+    bool accepts(const SKSE::QueryInterface* skse) {
+#ifdef FROZEN_LAKES_VR_ONLY
+        return skse && lake_runtime::supportsVR(lake_runtime::components(skse->RuntimeVersion()),skse->IsEditor());
+#else
+        return skse && lake_runtime::supports(lake_runtime::components(skse->RuntimeVersion()),skse->IsEditor());
+#endif
+    }
+}
+SKSEPluginVersion = [] {
+    SKSE::PluginVersionData v{};
+    v.PluginVersion(pluginVersion); v.PluginName("Frozen Lakes"); v.AuthorName("Ckw25");
+    // Select SKSE's explicit-runtime protocol. 2.1.x rejects the post-629
+    // struct bit; 2.2.x rejects the address-independent path without it.
+    // CommonLib loads the matching Address Library at SKSE::Init in both cases.
+#ifdef FROZEN_LAKES_VR_ONLY
+    if constexpr (lake_build::vr) {
+        for(std::size_t i=0;i<lake_runtime::vrHosts.size();++i) {
+            const auto& h=lake_runtime::vrHosts[i];
+            v.compatibleVersions[i]=REL::Version(h[0],h[1],h[2],h[3]).pack();
+        }
+        return v;
+    }
+#endif
+    static_assert(lake_runtime::aeHosts.size()<std::size(v.compatibleVersions));
+    for(std::size_t i=0;i<lake_runtime::aeHosts.size();++i) {
+        const auto& h=lake_runtime::aeHosts[i];
+        v.compatibleVersions[i]=REL::Version(h[0],h[1],h[2],h[3]).pack();
+    }
+    return v;
+}();
+SKSE_EXPORT bool SKSEPlugin_Query(const SKSE::QueryInterface* skse,SKSE::PluginInfo* info) {
+    if(!info) return false;
+    info->infoVersion=SKSE::PluginInfo::kVersion;
+    info->name="Frozen Lakes";
+    info->version=pluginVersion.pack();
+    return accepts(skse);
+}
+SKSEPluginLoad(const SKSE::LoadInterface* skse) {
+    if(!accepts(skse)) return false;
+    const auto host=skse->RuntimeVersion();
+    const auto executable=REL::Module::get().version();
+#ifdef FROZEN_LAKES_VR_ONLY
+    if(!lake_runtime::matchesVRExecutable(lake_runtime::components(host),lake_runtime::components(executable))) return false;
+#else
+    if(!lake_runtime::matchesExecutable(lake_runtime::components(host),lake_runtime::components(executable))) return false;
+#endif
+    SKSE::Init(skse);
+    loader=skse;
+    try {
+        if(auto dir=SKSE::log::log_directory()) {
+            auto sink=std::make_shared<spdlog::sinks::basic_file_sink_mt>((*dir/"FrozenLakes.log").string(),true);
+            auto logger=std::make_shared<spdlog::logger>("FrozenLakes",sink);
+            logger->flush_on(spdlog::level::info); spdlog::set_default_logger(logger);
+        }
+        auto* m=SKSE::GetMessagingInterface();
+        spdlog::info("Frozen Lakes {} on SKSE host {}, executable {}",pluginVersion.string("."),host.string("."),executable.string("."));
+        if(!m || !SKSE::GetSerializationInterface() || !SKSE::GetTaskInterface()) return false;
+        return m->RegisterListener(message);
+    } catch(const std::exception& e) {
+        spdlog::error("Initialization: {}",e.what()); return false;
+    }
+}

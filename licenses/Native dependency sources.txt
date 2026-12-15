@@ -1,0 +1,49 @@
+Frozen Lakes 1.0.3 desktop and 1.0.4 VR patch
+Native dependency sources
+
+These are the upstream revisions for the desktop and VR plugins. Clone CommonLibSSE-NG with its submodules.
+
+Desktop plugin
+CommonLibSSE-NG v6.7.1
+https://github.com/alandtse/CommonLibSSE-NG/tree/70c1acd5261210982bd52f6d4468a082fe04d798
+
+VR plugin
+CommonLibSSE-NG v6.7.0
+https://github.com/alandtse/CommonLibSSE-NG/tree/3d81614617910e7f34b33d8750881811b5e36445
+
+Valve OpenVR SDK, the extern/openvr submodule in both revisions
+https://github.com/ValveSoftware/openvr/tree/60eb187801956ad277f1cae6680e3a410ee0873b
+
+Libraries
+
+Use the x64-windows-static-md triplet. Package recipes and patches are available at this vcpkg revision.
+https://github.com/microsoft/vcpkg/tree/ee12231b20c95013c6638d845d04c91559a1d1ff/ports
+
+spdlog 1.16.0
+https://github.com/gabime/spdlog/tree/v1.16.0
+
+fmt 12.1.0
+https://github.com/fmtlib/fmt/tree/12.1.0
+
+DirectXTK, October 2025
+https://github.com/microsoft/DirectXTK/tree/273e95b4ac48478f8af1698db9f17cd525f0ede8
+
+DirectXMath, April 2025
+https://github.com/microsoft/DirectXMath/tree/apr2025
+
+JSON for Modern C++ 3.12.0 (vcpkg port revision 1)
+https://github.com/nlohmann/json/tree/v3.12.0
+
+rapidcsv 8.99
+The matching vcpkg overlay is under dependencies/ports/rapidcsv in the
+Frozen Lakes source download.
+https://github.com/d99kris/rapidcsv/tree/v8.99
+
+SimpleIni 4.25
+https://github.com/brofield/simpleini/tree/v4.25
+
+toml11 4.4.0
+https://github.com/ToruNiina/toml11/tree/v4.4.0
+
+Xbyak 7.28
+https://github.com/herumi/xbyak/tree/v7.28

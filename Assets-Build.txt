@@ -1,0 +1,37 @@
+Frozen Lakes 1.0.3
+Building the lake data
+
+Run the commands below from the source root on Windows. The build reads Skyrim's master files and writes two directories under build/. Use empty output directories for a fresh build.
+
+Requirements
+
+  Python 3.11 or later, NumPy, Pillow and Shapely 2.1 or later
+  GEOS 3.10 or later for constrained triangulation (included with Windows Shapely wheels)
+  PyNifly with its matching native Windows library (tested with the PyNifly 30 layout)
+  DirectXTex texconv.exe with BC7 support
+  Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm and Dragonborn.esm
+
+PowerShell
+
+Set the three input paths for your installation. The PyNifly directory must contain pyn/pynifly.py.
+
+  $gameData = Read-Host 'Skyrim Data directory'
+  $texconv = Read-Host 'Full path to texconv.exe'
+  $pynifly = Read-Host 'PyNifly io_scene_nifly directory'
+  $generated = Join-Path $PWD 'build/generated-data'
+  $output = Join-Path $PWD 'build/release-data'
+  $mapFile = Join-Path $generated 'SKSE/Plugins/FrozenLakes.tsv'
+  function Run-Python { python @args; if ($LASTEXITCODE) { throw "Python exited with $LASTEXITCODE" } }
+
+  Run-Python -m pip install numpy pillow 'shapely>=2.1'
+  Run-Python maps/generate.py --data $gameData --out $mapFile
+  Run-Python maps/verify_map.py $mapFile
+  Run-Python assets/build_lake_assets.py ./IceNG-original $texconv $generated
+  Run-Python distant/build_distant.py $mapFile $generated $pynifly
+  Run-Python assets/build_frozen_assets.py --data $generated --out $output
+
+The final step creates FrozenLakes.esp and assembles the art and tables it references. The shipped game data can also be used as the --data input to rebuild the ESP and assemble a new output directory using the Python standard library alone.
+
+The builder also generates Seasons/FrozenLakes_SNOW.ini from the ice statics in FrozenLakes.esp. Keep the local form IDs and plugin name together when rebuilding the list.
+
+The original Ice NG tile supplies the mesh and collision. See Ice NG mesh notice.txt for its terms. The five texture inputs in assets/materials are from ambientCG and Poly Haven. See assets/materials/Credits.txt for the authors and licenses.
