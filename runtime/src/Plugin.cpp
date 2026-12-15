@@ -23,6 +23,7 @@
 #include "LakePressure.h"
 #include "LakeShock.h"
 #include "LakeRuntime.h"
+#include "LakePaths.h"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -127,6 +128,9 @@ namespace
     std::optional<Tile> swimmerPocket;
     Clock::time_point shoreUpdate{},wheelScan{};
     std::unordered_map<RE::FormID,Clock::time_point> recentlyLifted;
+    // Moves whenever a sheet of walkable ice appears or goes, so the walking
+    // paths are brought in line only when the ice under them changed.
+    std::uint64_t iceGeneration{};
 
     RE::FormID resolveMapID(RE::TESDataHandler* data,const std::string& key) {
         auto bar=key.find('|');
@@ -270,6 +274,7 @@ namespace
                 const unsigned mask=frontTemplatesReady ? cell.footprint(display) : (display.contains(cell.rank)?15u:0u);
                 if(mask) w.frozen.insert_or_assign(tile,w.heights.at(tile));
                 else w.frozen.erase(tile);
+                ++iceGeneration;
                 if(mask && mask!=15) {
                     fronts.insert_or_assign(tile,lake_season::frontKey(tile,mask));
                     ++partial;
@@ -407,12 +412,14 @@ namespace
         if(auto entry=byRef.find(a->second.id); entry!=byRef.end() && entry->second==p) byRef.erase(entry);
         destroy(a->second);
         live.erase(a);
+        ++iceGeneration;
     }
     void promote(Patch p,const Active& a,const Owner& ref) {
         if(live.contains(p)) removePatch(p);
         ++streamStats.mounted;
         live[p]=a;
         byRef[a.id]=p;
+        ++iceGeneration;
         if(a.rim) {
             // Do not leave the collision of an old coarse sheet across the
             // opening after its replacement rim has actually loaded.
@@ -1556,6 +1563,7 @@ namespace
         drainRetired();
         const bool entered=id!=currentWorld;
         if(entered) {
+            lake_paths::restoreAll("a change of worldspace");
             for(auto& [number,b]:basins) if(b.world==currentWorld) { b.visible.reset(); b.applied=false; }
             clearLive(true);
             currentWorld=id;
@@ -1563,7 +1571,7 @@ namespace
         }
         sampleSeasons(id,t,hour(),entered);
         auto it=worlds.find(id);
-        if(it==worlds.end()) { legacyExterior=false; return; }
+        if(it==worlds.end()) { legacyExterior=false; lake_paths::putBackPending(); return; }
         MeleeFrame::poll(pc);
         auto& w=it->second;
         const auto now=Clock::now();
@@ -1594,6 +1602,7 @@ namespace
             w.frozen[*swimmerPocket]=w.heights.at(*swimmerPocket);
             swimmerPocket.reset();
             dirty=true;
+            ++iceGeneration;
         }
         const auto* swimmerBank=swimming?lake_edges::find(id,t):nullptr;
         if(swimming && w.frozen.contains(t) && (!swimmerBank || swimmerBank->covers(t,pos.x,pos.y))) {
@@ -1616,6 +1625,7 @@ namespace
                         swimmerPocket=t;
                         w.frozen.erase(t);
                         dirty=true;
+                        ++iceGeneration;
                     }
                 }
             }
@@ -1701,6 +1711,7 @@ namespace
         }
         updatePressure(pc,pos,now);
         updateShore(space,now);
+        lake_paths::sync(space,[](float x,float y){ return shoreSurface(x,y); },iceGeneration);
     }
     void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
         const auto epoch=generation.load();
@@ -1815,6 +1826,7 @@ namespace
             ArrowContact::install();
             ShockRune::install();
             if(auto* actions=SKSE::GetActionEventSource()) actions->AddEventSink(&inputs);
+            lake_paths::install();
             timer=CreateThreadpoolTimer(queueTick,nullptr,nullptr);
             if(timer) {
                 LARGE_INTEGER due{}; due.QuadPart=-2500000;
@@ -1826,8 +1838,8 @@ namespace
             }
             break;
         }
-        case MI::kPreLoadGame: running=false; ++generation; clearLive(false); break;
-        case MI::kNewGame: ++generation; clearLive(false); revert(nullptr); running=true; break;
+        case MI::kPreLoadGame: lake_paths::restoreAll("a load"); running=false; ++generation; clearLive(false); break;
+        case MI::kNewGame: lake_paths::restoreAll("a new game"); ++generation; clearLive(false); revert(nullptr); running=true; break;
         case MI::kPostLoadGame: running=m->data!=nullptr; dirty=true; break;
         }
     }
