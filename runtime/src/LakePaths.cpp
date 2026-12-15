@@ -1,0 +1,618 @@
+// Walking paths over frozen water. The engine never edits a loaded navmesh in
+// place: for every obstacle and door it builds a new NavMesh, copies the old one
+// into it, changes the copy and swaps it in under the old form ID (1.6.1170
+// ObstacleTaskData 30612 and its swap 30613; 1.5.97 29795 / 29796). This file
+// makes the same calls, in the same order, under the same lock, with the bed
+// of a frozen lake raised to the ice top. The rules are in LakePathsModel.h.
+#include "LakePaths.h"
+#include "LakePathsModel.h"
+#include "LakeBuild.h"
+#include <SKSE/SKSE.h>
+#include <spdlog/spdlog.h>
+#include <Windows.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace lake_paths {
+namespace {
+#ifndef FROZEN_LAKES_VR_ONLY
+    // The engine's calls (Address Library IDs, SE 1.5.97 / AE). VR has no rows
+    // for them, so the VR build makes no paths.
+    RE::NavMesh* construct(void* memory) {
+        using func_t=RE::NavMesh*(void*);
+        static REL::Relocation<func_t> func{RELOCATION_ID(29369,30217)};
+        return func(memory);
+    }
+    // The engine passes navmeshes as smart pointers: one pointer, the count in
+    // the BSNavmesh part. A pointer-sized holder stands in for them here.
+    struct Holder { RE::NavMesh* mesh{}; };
+    // A count of ours on a navmesh; the last count frees it as the engine's
+    // own smart pointer does.
+    using Count=RE::BSTSmartPointer<RE::BSNavmesh>;
+    // Copies `from` into `to`. Takes `to` by value: the engine counts it up
+    // before the call and the call gives that count back.
+    void copyInto(RE::NavMesh* from,RE::NavMesh* to) {
+        using func_t=void(RE::NavMesh*,Holder*);
+        static REL::Relocation<func_t> func{RELOCATION_ID(29394,30245)};
+        static_cast<RE::BSNavmesh*>(to)->IncRef();
+        Holder byValue{to};
+        func(from,&byValue);
+    }
+    // Replaces one navmesh of the cell by another (both by reference): under
+    // the cell's own lock it adds `in` to the cell's array and then removes
+    // `out` (1.6.1170: 19314, then 30348). False = the cell has no array or
+    // refused, and nothing changed.
+    bool replaceInCell(RE::TESObjectCELL* cell,RE::NavMesh* out,RE::NavMesh* in) {
+        using func_t=bool(RE::TESObjectCELL*,const Holder*,const Holder*);
+        static REL::Relocation<func_t> func{RELOCATION_ID(18517,18975)};
+        const Holder a{out},b{in};
+        return func(cell,&a,&b);
+    }
+    void takeFormID(RE::TESForm* form,RE::FormID id) {
+        using func_t=void(RE::TESForm*,RE::FormID);
+        static REL::Relocation<func_t> func{RELOCATION_ID(29491,30339)};
+        func(form,id);
+    }
+    // The obstacle manager's lock, held by the engine around its own swaps.
+    RE::BSReadWriteLock* obstacleLock() {
+        static REL::Relocation<RE::BSReadWriteLock*> lock{RELOCATION_ID(515948,402045)};
+        return lock.get();
+    }
+    // Whether the obstacle manager has a batch of navmesh copies out on its
+    // task threads. Its update (SE 29618 / AE 30450, under the lock above)
+    // sets +0x240 to 1 when it hands a batch out and back to 0 once it has
+    // swapped the finished copies in (SE 29634 / AE 30467 -> 29796 / 30613).
+    // Those copies were made from the navmesh that was live when the batch
+    // went out, and the swap does not look again: a swap of ours in between
+    // would be overwritten by a copy of the old navmesh. Read under the lock.
+    bool obstacleBatchOut() {
+        static REL::Relocation<std::uintptr_t*> manager{RELOCATION_ID(514282,400442)};
+        const auto at=*manager.get();
+        return at && *reinterpret_cast<const std::uint32_t*>(at+0x240)!=0;
+    }
+    bool batchOutNow() {
+        RE::BSReadLockGuard obstacles{*obstacleLock()};
+        return obstacleBatchOut();
+    }
+    // The lock of every cell's navmesh array: the engine's add (13752 / 19314)
+    // and its removal by index (29499 / 30350) take it to write, the removal by
+    // value (29497 / 30348) searches under it to read. The array's pointer in
+    // the cell is read under the cell's own spin lock, as the replace does
+    // (18975 +0x2B, +0x30).
+    RE::BSReadWriteLock* arrayLock() {
+        static REL::Relocation<RE::BSReadWriteLock*> lock{RELOCATION_ID(515945,402042)};
+        return lock.get();
+    }
+    // The two halves of the cell's replace, for taking back a replace that
+    // left the cell with something other than the copy alone. Called under
+    // the cell's own lock, as the replace calls them (18975 +0x2B..+0xAD).
+    // Both take the navmesh by value and give that count back before they
+    // return (19314 +0x93..+0xB2, 30348 +0x9A..+0xB1), so it is counted up
+    // first, as the replace does (18975 +0x78, +0x9D).
+    void arrayAdd(RE::NavMeshArray* array,RE::NavMesh* mesh) {
+        using func_t=std::int32_t(RE::NavMeshArray*,Holder*,bool);
+        static REL::Relocation<func_t> func{RELOCATION_ID(13752,19314)};
+        static_cast<RE::BSNavmesh*>(mesh)->IncRef();
+        Holder byValue{mesh};
+        func(array,&byValue,true);
+    }
+    void arrayRemove(RE::NavMeshArray* array,RE::NavMesh* mesh) {
+        using func_t=void(RE::NavMeshArray*,Holder*);
+        static REL::Relocation<func_t> func{RELOCATION_ID(29497,30348)};
+        static_cast<RE::BSNavmesh*>(mesh)->IncRef();
+        Holder byValue{mesh};
+        func(array,&byValue);
+    }
+
+    // What a raised navmesh was before: which triangles lost the Water flag,
+    // which dry ones gained it, and the heights its moved corners had. Only
+    // raised navmeshes are kept; every other loaded navmesh is its own original.
+    struct Raised {
+        RE::FormID cell{};
+        // The navmesh's size when the raise was recorded: what an obstacle cut
+        // of the engine's adds later comes after it (LakePathsModel.h, adopt).
+        std::size_t triangleCount{},cornerCount{};
+        std::vector<std::uint16_t> triangles;
+        std::vector<std::uint16_t> flooded;
+        std::vector<std::pair<std::uint16_t,float>> corners;
+    };
+    std::unordered_map<RE::FormID,Raised> raised;
+    // The navmesh object each was last brought in line as, with the ice it was
+    // planned for (0 for a put-back) and whether it was in the ring: a sync
+    // skips one where all three are the same, so a cell crossing or a retry
+    // plans only what changed.
+    struct Planned { const RE::NavMesh* mesh{}; std::uint64_t generation{}; bool inside{}; };
+    std::unordered_map<RE::FormID,Planned> planned;
+    std::uint64_t planning{};
+    // One round brings every loaded navmesh in line once; a round cut short by
+    // the time budget goes on in the next update from where it stopped (the
+    // navmeshes already visited this round are passed over), and its retries
+    // are counted when the round ends.
+    struct Round { bool open{},fresh{},again{},restoreFailed{},batch{}; std::unordered_set<RE::FormID> visited; };
+    Round round;
+    // The round each navmesh was last visited in: a new round starts with
+    // the navmeshes the last ones did not reach, so none is left behind when
+    // the ice keeps changing.
+    std::unordered_map<RE::FormID,std::uint64_t> visitedIn;
+    std::uint64_t rounds{};
+    // Each navmesh and reason logged once, until the next load, new game or
+    // loading screen (the cells are loaded again after one).
+    std::set<std::pair<RE::FormID,const char*>> warned;
+    // Navmeshes the game refuses to raise here (the replace's master and
+    // temporary-data test), skipped while that same object is loaded: a cell
+    // that loads again, or a load, gets another try.
+    std::unordered_map<RE::FormID,const RE::NavMesh*> refused;
+    // Navmeshes whose cell lost them in a swap the array could not take back;
+    // left as they are until the cells load again.
+    std::unordered_set<RE::FormID> stuck;
+    // An original the cell let go of while the info map still names it: held
+    // here, as the info map's pointer is not counted, until the info map
+    // names another navmesh.
+    std::vector<Count> stranded;
+    RE::FormID lastWorld{};
+    int lastX{},lastY{},lastReach{-2};
+    std::uint64_t lastGeneration{~0ull};
+    bool retry{};
+    // A swap the engine is itself in the middle of is tried again on the next
+    // updates; past this many in a row a raise waits for the ice or the cell
+    // to change, so a navmesh that cannot be swapped never costs every update,
+    // while a put-back (a raise that must come off) is tried every backoff.
+    constexpr unsigned maxRetries=20;
+    constexpr auto backoff=std::chrono::seconds(5);
+    unsigned retries{};
+    std::chrono::steady_clock::time_point retryAt{};
+    // Ice streams in a few sheets per update; the navmesh is brought in line
+    // once the sheets have settled, not once per sheet.
+    constexpr auto settle=std::chrono::seconds(1);
+    // ...but never later than this after the first change not yet brought in
+    // line, so a hole opened during streaming or a fight is put back without
+    // waiting for calm.
+    constexpr auto longest=std::chrono::seconds(3);
+    // How long one update may spend planning; what is left goes on in the
+    // next update, so a big lake never stalls a frame.
+    constexpr auto budget=std::chrono::milliseconds(2);
+    std::uint64_t seenGeneration{~0ull};
+    std::chrono::steady_clock::time_point generationMoved{},firstPending{};
+
+    // Every state of this file, for whichever thread calls in. The engine's
+    // locks are only ever taken inside it, never the other way round.
+    std::mutex state;
+    RE::BSNavmeshInfo* infoOf(RE::FormID id) {
+        auto* tes=RE::TES::GetSingleton();
+        auto* map=tes ? tes->GetRuntimeData2().unk2A8 : nullptr;
+        return map ? map->GetNavmeshInfo(id) : nullptr;
+    }
+    bool inCell(RE::TESObjectCELL* cell,const RE::NavMesh* mesh) {
+        if(!cell) return false;
+        RE::BSSpinLockGuard cellGuard{cell->GetRuntimeData().spinLock};
+        auto* array=cell->GetRuntimeData().navMeshes;
+        if(!array) return false;
+        RE::BSReadLockGuard guard{*arrayLock()};
+        return std::ranges::any_of(array->navMeshes,[&](const auto& entry){ return entry.get()==mesh; });
+    }
+    void warnOnce(RE::FormID id,const char* what) {
+        if(warned.insert({id,what}).second) spdlog::warn("Paths: navmesh {:08X} left as it is: {}",id,what);
+    }
+    void errorOnce(RE::FormID id,const char* what) {
+        if(warned.insert({id,what}).second) spdlog::error("Paths: navmesh {:08X}: {}",id,what);
+    }
+    struct Original {
+        std::vector<Triangle> triangles;
+        std::vector<Corner> corners;
+        bool water{};
+    };
+    // The navmesh as its plugin made it: the object as it is now, with what a
+    // raise of ours changed taken back out. The record is read whether or not
+    // the object still carries the raise (the engine may have swapped in its own
+    // copy for an obstacle, or loaded the navmesh again from its file).
+    bool original(const RE::NavMesh* mesh,const Raised* r,Original& o) {
+        o.corners.reserve(mesh->vertices.size());
+        for(const auto& v:mesh->vertices) o.corners.push_back({v.location.x,v.location.y,v.location.z});
+        o.triangles.reserve(mesh->triangles.size());
+        for(const auto& t:mesh->triangles)
+            o.triangles.push_back({{t.vertices[0],t.vertices[1],t.vertices[2]},t.triangleFlags.underlying()});
+        if(r) {
+            for(auto i:r->triangles) {
+                if(i>=o.triangles.size()) return false;
+                o.triangles[i].flags|=waterFlag;
+            }
+            for(auto i:r->flooded) {
+                if(i>=o.triangles.size()) return false;
+                o.triangles[i].flags&=static_cast<std::uint16_t>(~waterFlag);
+            }
+            for(const auto& [i,z]:r->corners) {
+                if(i>=o.corners.size()) return false;
+                o.corners[i].z=z;
+            }
+            if(o.triangles.size()>r->triangleCount || o.corners.size()>r->cornerCount)
+                adopt(o.triangles,o.corners,r->triangleCount,r->cornerCount,r->triangles);
+        }
+        for(const auto& t:o.triangles) {
+            if(std::ranges::any_of(t.corners,[&](auto c){ return c>=o.corners.size(); })) return false;
+            if(!(t.flags & deletedFlag) && (t.flags & waterFlag)) o.water=true;
+        }
+        return true;
+    }
+    bool matches(const RE::NavMesh* mesh,const Original& o,const Plan& p) {
+        for(std::size_t i=0;i<o.triangles.size();++i) {
+            const bool nowWater=(mesh->triangles[static_cast<std::uint32_t>(i)].triangleFlags.underlying() & waterFlag)!=0;
+            const bool wantWater=(o.triangles[i].flags & waterFlag) ? !p.lifted[i] : p.flooded[i]!=0;
+            if(nowWater!=wantWater) return false;
+        }
+        for(std::size_t i=0;i<o.corners.size();++i)
+            if(mesh->vertices[static_cast<std::uint32_t>(i)].location.z!=p.height[i]) return false;
+        return true;
+    }
+    void remember(RE::FormID id,RE::FormID cell,const Original& o,const Plan& p) {
+        if(!p.count && std::ranges::none_of(p.flooded,[](auto f){ return f!=0; })) { raised.erase(id); return; }
+        Raised r{cell,o.triangles.size(),o.corners.size()};
+        for(std::size_t i=0;i<p.lifted.size();++i) if(p.lifted[i]) r.triangles.push_back(static_cast<std::uint16_t>(i));
+        for(std::size_t i=0;i<p.flooded.size();++i) if(p.flooded[i]) r.flooded.push_back(static_cast<std::uint16_t>(i));
+        for(const auto& [i,z]:moved(o.corners,p)) r.corners.emplace_back(i,o.corners[i].z);
+        raised.insert_or_assign(id,std::move(r));
+    }
+    // restoreFailed: a navmesh carrying a raise of ours could not be changed
+    // now (a put-back, or a raise taken back over a new hole). batch: a swap
+    // waited for the engine's obstacle batch.
+    struct Tally { unsigned raisedMeshes{},restoredMeshes{},triangles{}; bool restoreFailed{},batch{}; };
+
+    // Makes the navmesh of `cell` match the ice (`surface` null = put back).
+    // Returns false when it could not be done now and is to be tried again.
+    // `mesh` is held by the caller from the moment it was read off the cell.
+    bool reconcile(RE::TESObjectCELL* cell,RE::NavMesh* mesh,const Surface* surface,Tally& tally) {
+        const auto id=mesh->GetFormID();
+        // A copy of the engine's that has not yet taken its form ID is never
+        // taken for a navmesh to raise.
+        if(!id) return true;
+        const auto known=raised.find(id);
+        const Raised* record=known==raised.end() ? nullptr : &known->second;
+        if(stuck.contains(id)) {
+            if(record) errorOnce(id,"lost from its cell in a swap while it carried a raise; it stays so until the cells load again");
+            return true;
+        }
+        if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==mesh) return true;
+        const Planned now{mesh,surface ? planning : std::uint64_t{},surface!=nullptr};
+        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==now.mesh &&
+           last->second.generation==now.generation && last->second.inside==now.inside) return true;
+        // Whatever stops the change below, a navmesh that carries a raise of
+        // ours is tried again until it is in line with the ice.
+        const auto again=[&]{ planned.erase(id); if(record) tally.restoreFailed=true; return false; };
+        const auto done=[&](const RE::NavMesh* live){ planned.insert_or_assign(id,Planned{live,now.generation,now.inside}); return true; };
+        Original o;
+        if(!original(mesh,record,o)) { warnOnce(id,"its triangle or corner list does not match what was raised"); return done(mesh); }
+        if(!o.water) { raised.erase(id); return done(mesh); }
+        const auto none=[](float,float){ return std::optional<float>{}; };
+        const Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface) : plan(o.triangles,o.corners,none);
+        if(!p.valid) { warnOnce(id,"its corners are not finite"); return done(mesh); }
+        if(matches(mesh,o,p)) { remember(id,cell->GetFormID(),o,p); return done(mesh); }
+        auto* info=infoOf(id);
+        if(!info || info->navMesh!=static_cast<RE::BSNavmesh*>(mesh) || !inCell(cell,mesh)) return again();
+        void* memory=RE::malloc(sizeof(RE::NavMesh));
+        if(!memory) return again();
+        std::memset(memory,0,sizeof(RE::NavMesh));
+        RE::NavMesh* copy=construct(memory);
+        if(!copy) { RE::free(memory); return again(); }
+        Count made{copy};
+        copyInto(mesh,copy);
+        if(copy->triangles.size()!=o.triangles.size() || copy->vertices.size()!=o.corners.size()) {
+            warnOnce(id,"the engine's copy came out a different size");
+            return done(mesh);
+        }
+        float highest=-std::numeric_limits<float>::infinity();
+        for(std::size_t i=0;i<o.triangles.size();++i) {
+            auto& t=copy->triangles[static_cast<std::uint32_t>(i)];
+            const auto flags=flagsFor(t.triangleFlags.underlying(),(o.triangles[i].flags & waterFlag)!=0,p.lifted[i]!=0,p.flooded[i]!=0);
+            t.triangleFlags=static_cast<RE::BSNavmeshTriangle::TriangleFlag>(flags);
+        }
+        // Every corner gets its planned height: a moved one its new height,
+        // every other one the height its original has.
+        for(std::size_t i=0;i<o.corners.size();++i) copy->vertices[static_cast<std::uint32_t>(i)].location.z=p.height[i];
+        for(const auto& [i,z]:moved(o.corners,p)) highest=std::max(highest,z);
+        // The lookup grid's bounds were made from the bed. A place on the
+        // raised sheet must still fall inside them.
+        auto& grid=copy->meshGrid;
+        if(std::isfinite(highest) && grid.gridBoundsMax.z<highest) grid.gridBoundsMax.z=highest;
+        auto* lock=obstacleLock();
+        lock->LockForWrite();
+        // The engine's own swaps run under this lock: the navmesh read above
+        // must still be the live one when the copy goes in, and no batch of
+        // the engine's may be out (its copies would undo this swap).
+        const bool batch=obstacleBatchOut();
+        const bool current=!batch && infoOf(id)==info && info->navMesh==static_cast<RE::BSNavmesh*>(mesh) && inCell(cell,mesh);
+        // The form ID and the info map follow only a copy the cell really
+        // holds: the info map's pointer is not counted, so a copy left
+        // outside the cell would be freed under it.
+        const bool replaced=current && replaceInCell(cell,mesh,copy);
+        bool meshIn=replaced && inCell(cell,mesh);
+        const bool copyIn=replaced && inCell(cell,copy);
+        const bool placed=copyIn && !meshIn;
+        if(placed) {
+            takeFormID(mesh,0);
+            takeFormID(copy,id);
+            copy->SetFile(mesh->GetFile(-1));
+            info->navMesh=copy;
+        } else if(replaced) {
+            // The replace adds the copy, then removes the original (18975
+            // +0x8B, +0xAD). Whichever half did not land is taken back, so the
+            // cell holds the original alone, as before.
+            RE::BSSpinLockGuard guard{cell->GetRuntimeData().spinLock};
+            auto* array=cell->GetRuntimeData().navMeshes;
+            if(array && copyIn) arrayRemove(array,copy);
+            if(array && !meshIn) arrayAdd(array,mesh);
+            meshIn=inCell(cell,mesh);
+            // A cell that could not take its original back has lost it, while
+            // the info map still names it: it is held here so it is not freed
+            // under the info map.
+            if(!meshIn) stranded.push_back(Count{mesh});
+        }
+        lock->UnlockForWrite();
+        if(batch) tally.batch=true;
+        if(!current) return again();
+        if(!replaced) {
+            // The replace refuses a navmesh whose file is not a master in a cell
+            // without temporary data (18975 +0x42..+0x69). A first raise is not
+            // tried again while this object stays loaded; a navmesh carrying a raise
+            // of ours keeps being tried, as it must never stay over open water.
+            if(surface && !record) {
+                refused.insert_or_assign(id,mesh);
+                warnOnce(id,"the game does not swap it here (its file is not a master and its cell holds no temporary data)");
+                return true;
+            }
+            errorOnce(id,"the game refused to swap it back; it is tried again");
+            return again();
+        }
+        if(!placed) {
+            if(meshIn) {
+                errorOnce(id,"its cell did not take the copy alone; the swap was taken back and is tried again");
+                return again();
+            }
+            stuck.insert(id);
+            errorOnce(id,"its cell lost it in a swap and could not take it back; it is left until the cells load again");
+            return true;
+        }
+        remember(id,cell->GetFormID(),o,p);
+        if(p.count) { ++tally.raisedMeshes; tally.triangles+=static_cast<unsigned>(p.count); }
+        else ++tally.restoredMeshes;
+        return done(copy);
+    }
+    // The navmesh with form `id` in its cell, wherever that cell is now, held.
+    // Read under the obstacle lock (an engine swap gives the copy its form ID
+    // only after the replace, 30613 +0xDB..+0x157, all under that lock) and
+    // the navmesh array lock.
+    std::pair<RE::TESObjectCELL*,Count> find(RE::FormID id,RE::FormID cellID) {
+        auto* cell=RE::TESForm::LookupByID<RE::TESObjectCELL>(cellID);
+        if(!cell) return {};
+        RE::BSReadLockGuard obstacles{*obstacleLock()};
+        RE::BSSpinLockGuard cellGuard{cell->GetRuntimeData().spinLock};
+        auto* array=cell->GetRuntimeData().navMeshes;
+        if(!array) return {};
+        RE::BSReadLockGuard guard{*arrayLock()};
+        for(const auto& entry:array->navMeshes)
+            if(auto* mesh=entry.get(); mesh && mesh->GetFormID()==id) return {cell,Count{mesh}};
+        return {};
+    }
+    // Lets go of a held original once the info map names another navmesh.
+    void release() {
+        if(stranded.empty()) return;
+        RE::BSReadLockGuard obstacles{*obstacleLock()};
+        std::erase_if(stranded,[](const Count& held) {
+            auto* info=infoOf(static_cast<const RE::NavMesh*>(held.get())->GetFormID());
+            return !info || info->navMesh!=held.get();
+        });
+    }
+    // Puts back every raised navmesh that can be reached. A record whose
+    // navmesh is in no loaded cell is dropped: the cell let go of its copy,
+    // and the navmesh is read again from its file when the cell loads.
+    // Returns how many could not be put back now.
+    unsigned putBack(Tally& tally) {
+        std::vector<std::pair<RE::FormID,RE::FormID>> all;
+        for(const auto& [id,r]:raised) all.emplace_back(id,r.cell);
+        unsigned left=0;
+        for(const auto& [id,cellID]:all) {
+            const auto [cell,mesh]=find(id,cellID);
+            if(!cell || !mesh) { raised.erase(id); planned.erase(id); continue; }
+            if(!reconcile(cell,static_cast<RE::NavMesh*>(mesh.get()),nullptr,tally)) ++left;
+        }
+        release();
+        return left;
+    }
+    int reachNow() {
+        static RE::Setting* const setting=[] {
+            auto* ini=RE::INISettingCollection::GetSingleton();
+            return ini ? ini->GetSetting("uGridsToLoad:General") : nullptr;
+        }();
+        return ring(setting ? setting->GetUnsignedInteger() : 5u);
+    }
+    struct Loading final : RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+        RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e,RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+            if(e && e->opening && e->menuName==RE::LoadingMenu::MENU_NAME) restoreAll("a loading screen");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    } loading;
+#endif
+}
+
+void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surface& surface,[[maybe_unused]] std::uint64_t iceGeneration) {
+#ifndef FROZEN_LAKES_VR_ONLY
+    if(!world) return;
+    const std::scoped_lock guard{state};
+    auto* pc=RE::PlayerCharacter::GetSingleton();
+    auto* here=pc ? pc->GetParentCell() : nullptr;
+    const auto* at=here && !here->IsInteriorCell() ? here->GetCoordinates() : nullptr;
+    if(!at) return;
+    const int reach=reachNow();
+    const auto started=std::chrono::steady_clock::now();
+    if(iceGeneration!=seenGeneration) {
+        // The first change since the ice was last brought in line starts the
+        // longest wait.
+        if(seenGeneration==lastGeneration) firstPending=started;
+        seenGeneration=iceGeneration;
+        generationMoved=started;
+    }
+    const bool moved=world->GetFormID()!=lastWorld || at->cellX!=lastX || at->cellY!=lastY || reach!=lastReach;
+    const bool iceSettled=iceGeneration!=lastGeneration && (started-generationMoved>=settle || started-firstPending>=longest);
+    const bool due=retry && started>=retryAt;
+    if(!due && !moved && !iceSettled) return;
+    // While the engine's obstacle batch is out no swap can go in; the work
+    // waits, uncounted, for the next update.
+    if(batchOutNow()) return;
+    if(iceSettled) lastGeneration=iceGeneration;
+    planning=lastGeneration;
+    // A new place or new ice starts a new round; otherwise an unfinished one
+    // goes on where it stopped.
+    if(moved || iceSettled || !round.open) {
+        round=Round{true,moved || iceSettled};
+        ++rounds;
+    }
+    Tally tally;
+    bool unfinished=false;
+    // At least one navmesh not yet visited this round is brought in line in
+    // every update, however long the listing took, so the round always ends.
+    unsigned handled=0;
+    const auto step=[&](RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Surface* ice) {
+        if(unfinished || round.visited.contains(id)) return;
+        if(handled && std::chrono::steady_clock::now()-started>=budget) { unfinished=true; return; }
+        ++handled;
+        round.visited.insert(id);
+        visitedIn.insert_or_assign(id,rounds);
+        round.again|=!reconcile(cell,mesh,ice,tally);
+    };
+    std::unordered_set<RE::FormID> seen;
+    // A swap adds to and removes from the cell's array, so the navmeshes are
+    // listed first, each held from the moment it is read, and reconciled from
+    // the list.
+    struct Entry { RE::TESObjectCELL* cell; Count mesh; bool inside; };
+    std::vector<Entry> list;
+    {
+        // Each array is read under the obstacle lock (a form ID is given only
+        // after the replace, under it), the cell's spin lock (its pointer) and
+        // the navmesh array lock (its entries).
+        RE::BSReadLockGuard obstacles{*obstacleLock()};
+        RE::TES::GetSingleton()->ForEachCell([&](RE::TESObjectCELL* cell) {
+            if(!cell || !cell->IsAttached() || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=world) return;
+            const auto* c=cell->GetCoordinates();
+            if(!c) return;
+            const bool inside=inRing(at->cellX,at->cellY,c->cellX,c->cellY,reach);
+            RE::BSSpinLockGuard cellGuard{cell->GetRuntimeData().spinLock};
+            auto* array=cell->GetRuntimeData().navMeshes;
+            if(!array) return;
+            RE::BSReadLockGuard arrays{*arrayLock()};
+            for(const auto& entry:array->navMeshes)
+                if(auto* mesh=entry.get()) list.push_back({cell,Count{mesh},inside});
+        });
+    }
+    // First every navmesh that carries a raise or leaves the ring (taking a
+    // raise off open water never waits behind new raises), then the rest;
+    // within each, the ones visited longest ago first.
+    const auto order=[&](const Entry& e) {
+        const auto id=static_cast<RE::NavMesh*>(e.mesh.get())->GetFormID();
+        const auto last=visitedIn.find(id);
+        return std::pair{e.inside && !raised.contains(id),last==visitedIn.end() ? 0ull : last->second};
+    };
+    std::ranges::stable_sort(list,[&](const Entry& a,const Entry& b){ return order(a)<order(b); });
+    for(const auto& e:list) {
+        auto* mesh=static_cast<RE::NavMesh*>(e.mesh.get());
+        const auto id=mesh->GetFormID();
+        seen.insert(id);
+        step(e.cell,mesh,id,e.inside?&surface:nullptr);
+    }
+    // A raised navmesh whose cell is no longer loaded here is put back too.
+    std::vector<std::pair<RE::FormID,RE::FormID>> away;
+    for(const auto& [id,r]:raised) if(!seen.contains(id)) away.emplace_back(id,r.cell);
+    for(const auto& [id,cellID]:away) {
+        if(unfinished) break;
+        const auto [cell,mesh]=find(id,cellID);
+        if(!cell || !mesh) { raised.erase(id); planned.erase(id); continue; }
+        step(cell,static_cast<RE::NavMesh*>(mesh.get()),id,nullptr);
+    }
+    release();
+    lastWorld=world->GetFormID(); lastX=at->cellX; lastY=at->cellY; lastReach=reach;
+    round.restoreFailed|=tally.restoreFailed;
+    round.batch|=tally.batch;
+    if(unfinished) {
+        retry=true;
+        retryAt=started;
+    } else {
+        // The round is over: what could not be done counts as one try, a
+        // navmesh nobody listed any more is forgotten.
+        const bool again=round.again;
+        if(!round.batch) retries=again ? (round.fresh ? 1u : retries+1) : 0u;
+        if(again && retries==maxRetries && !round.batch)
+            spdlog::warn("Paths: a navmesh could not be swapped after {} tries; {}",maxRetries,
+                round.restoreFailed ? "a raised one is tried again every few seconds" : "waiting for the ice or the cell to change");
+        retry=again && (round.batch || retries<maxRetries || round.restoreFailed);
+        retryAt=round.batch || retries<maxRetries ? started : started+backoff;
+        const auto gone=[&](const auto& item){ return !seen.contains(item.first) && !raised.contains(item.first); };
+        std::erase_if(planned,gone);
+        std::erase_if(visitedIn,gone);
+        std::erase_if(refused,gone);
+        round.open=false;
+    }
+    if(tally.raisedMeshes || tally.restoredMeshes) {
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
+        spdlog::info("Paths: {} navmeshes raised ({} triangles), {} put back, {} left raised, in {} us{}",
+            tally.raisedMeshes,tally.triangles,tally.restoredMeshes,raised.size(),us,unfinished ? " (more next update)" : "");
+    }
+#endif
+}
+
+void restoreAll([[maybe_unused]] const char* why) {
+#ifndef FROZEN_LAKES_VR_ONLY
+    const std::scoped_lock guard{state};
+    warned.clear();
+    refused.clear();
+    stuck.clear();
+    planned.clear();
+    visitedIn.clear();
+    round=Round{};
+    // The next sync raises again wherever the player is, even in the same
+    // cell with the same ice.
+    lastReach=-2;
+    lastGeneration=~0ull;
+    if(raised.empty()) { release(); return; }
+    const auto started=std::chrono::steady_clock::now();
+    // With the engine's obstacle batch out no swap can go in: the put-back is
+    // left to the next update (sync, or putBackPending away from the lakes).
+    if(batchOutNow()) {
+        retry=true;
+        retries=0;
+        retryAt=started;
+        spdlog::info("Paths: put back for {} waits for the engine's obstacle batch",why);
+        return;
+    }
+    Tally tally;
+    const unsigned left=putBack(tally);
+    retry=left>0;
+    retries=0;
+    retryAt=started;
+    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
+    spdlog::info("Paths: {} navmeshes put back for {}, {} to try again, in {} us",tally.restoredMeshes,why,left,us);
+#endif
+}
+
+void putBackPending() {
+#ifndef FROZEN_LAKES_VR_ONLY
+    const std::scoped_lock guard{state};
+    if(raised.empty() || !retry) return;
+    const auto started=std::chrono::steady_clock::now();
+    if(started<retryAt || batchOutNow()) return;
+    Tally tally;
+    const unsigned left=putBack(tally);
+    if(!tally.batch) retries=left ? retries+1 : 0u;
+    retry=left>0;
+    retryAt=tally.batch || retries<maxRetries ? started : started+backoff;
+    if(tally.restoredMeshes) spdlog::info("Paths: {} navmeshes put back away from the lakes, {} to try again",tally.restoredMeshes,left);
+#endif
+}
+
+void install() {
+#ifndef FROZEN_LAKES_VR_ONLY
+    if(auto* ui=RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(&loading);
+#endif
+}
+}
