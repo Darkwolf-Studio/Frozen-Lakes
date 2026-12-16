@@ -11,12 +11,17 @@
 // obstacle updates change them (they too run off the main thread).
 namespace lake_paths {
 using Surface=std::function<std::optional<float>(float,float)>;
+// The ice as the paths ask it: where it bears an actor, and where a hole is open in it.
+struct Ice {
+    Surface surface;
+    std::function<bool(float,float)> opening;
+};
 
 // Bring the navmeshes of the loaded cells of `world` in line with the ice:
 // cells near the player get their frozen bed raised, every other loaded cell
 // is put back. Call it when the set of walkable ice or the player's cell has
 // changed; it does nothing when neither has.
-void sync(RE::TESWorldSpace* world,const Surface& surface,std::uint64_t iceGeneration);
+void sync(RE::TESWorldSpace* world,const Ice& ice,std::uint64_t iceGeneration);
 
 // Put every raised navmesh back, at once. Called before a loading screen,
 // a load, a new game and when the player leaves the worldspace.

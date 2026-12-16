@@ -41,6 +41,16 @@ inline constexpr float bankSpread=.5f;
 // over its own water. Where two sheets differ more (a seam between waters of
 // different heights) the triangle is left as it is.
 inline constexpr float seamReach=12.f;
+// How far apart the points an edge is judged by may lie. An edge is what a
+// walker crosses, and an opening in the ice can lie wholly on one between the
+// points taken inside the triangles on its two sides.
+inline constexpr float edgeStep=40.f;
+// How far the two sides of a link between navmeshes may end apart in height
+// and a walker still crosses it: no more than a shore corner may stand off the
+// ice top.
+inline constexpr float linkReach=bankReach;
+// How far off its parent's plane a corner of a cut piece may lie.
+inline constexpr float pieceReach=8.f;
 
 struct Corner { float x{},y{},z{}; };
 struct Triangle { std::array<std::uint16_t,3> corners{}; std::uint16_t flags{}; };
@@ -49,8 +59,10 @@ struct Plan {
     bool valid{};
     std::vector<std::uint8_t> lifted;   // one per triangle: raised onto the ice
     std::vector<std::uint8_t> flooded;  // one per triangle: a dry one whose corners rose over open water, made Water
+    std::vector<std::uint8_t> closed;   // one per triangle: raised, but left Water as a link of it ends at another height
     std::vector<float> height;          // one per corner: the corner's new height
     std::size_t count{};                // lifted triangles
+    bool walks(std::size_t i) const { return lifted[i] && !closed[i]; }
 };
 
 // The ice top a triangle stands on, or nothing when it does not all stand on
@@ -76,13 +88,37 @@ std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Sur
     return middle;
 }
 
+// Whether a walker can cross the triangle's edges: no opening in the ice on any
+// of them, and bearing ice along them. The ice stops at the bank line, so the
+// half of an edge nearest a bank corner need not bear, but an opening there
+// still counts; an edge between two bank corners runs along the shore.
+template<class Surface,class Opening>
+bool crossable(const std::array<Corner,3>& corner,const std::array<bool,3>& bank,float ice,Surface& surface,Opening& opening) {
+    for(int e=0;e<3;++e) {
+        const auto& p=corner[e];
+        const auto& q=corner[(e+1)%3];
+        const bool from=bank[e], to=bank[(e+1)%3];
+        const int steps=static_cast<int>(std::clamp(std::ceil(std::hypot(q.x-p.x,q.y-p.y)/edgeStep),1.f,static_cast<float>(4*maxSteps)));
+        for(int i=0;i<=steps;++i) {
+            const float t=static_cast<float>(i)/static_cast<float>(steps);
+            const float x=p.x+t*(q.x-p.x), y=p.y+t*(q.y-p.y);
+            if(opening(x,y)) return false;
+            if((from && to) || t<(from ? .5f : 1.f-wholeSpread) || t>(to ? .5f : wholeSpread)) continue;
+            const std::optional<float> here=surface(x,y);
+            if(!here || !std::isfinite(*here) || std::abs(*here-ice)>seamReach) return false;
+        }
+    }
+    return true;
+}
+
 // surface(x,y) answers the top of ice that bears an actor at that point, or
-// nothing where there is no ice, open water or a hole.
+// nothing where there is no ice, open water or a hole. opening(x,y) answers
+// whether a hole in the ice lies there, as against land or open water.
 //   - A triangle is raised when it was Water in the original navmesh, is not
 //     deleted, it stands on bearing ice (`bearing`: no hole inside it; for a
 //     triangle with a corner at the bank only its inner half is asked), and
 //     its middle is no higher than the ice top (water above a frozen basin is
-//     a different water).
+//     a different water), and its edges can be crossed (`crossable`).
 //   - A corner shared with a dry triangle at the shore (no lower than
 //     bankReach under the ice top) never moves: the bank stays where it is and
 //     the raised sheet slopes up to it, so no step is left at the shore. A dry
@@ -97,11 +133,12 @@ std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Sur
 //     on bearing ice (a shelf inside a hole) is flagged Water in the copy, so
 //     walkers keep off it, and given back its own flags when the raise is
 //     taken back. A bank triangle, with a corner up at the shore, never is.
-template<class Surface>
-Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface) {
+template<class Surface,class Opening>
+Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface,Opening opening) {
     Plan out;
     out.lifted.assign(triangles.size(),0);
     out.flooded.assign(triangles.size(),0);
+    out.closed.assign(triangles.size(),0);
     out.height.resize(corners.size());
     for(std::size_t i=0;i<corners.size();++i) {
         if(!std::isfinite(corners[i].x) || !std::isfinite(corners[i].y) || !std::isfinite(corners[i].z)) return {};
@@ -122,9 +159,11 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
         const auto& c=corners[t.corners[2]];
         const std::optional<float> middle=surface((a.x+b.x+c.x)/3.f,(a.y+b.y+c.y)/3.f);
         if(!middle || !std::isfinite(*middle)) continue;
-        const bool bank=std::ranges::any_of(t.corners,[&](auto k){ return dry[k] && corners[k].z>=*middle-bankReach; });
+        std::array<bool,3> atBank{};
+        for(int k=0;k<3;++k) atBank[k]=dry[t.corners[k]] && corners[t.corners[k]].z>=*middle-bankReach;
+        const bool bank=atBank[0] || atBank[1] || atBank[2];
         const std::optional<float> ice=bearing(a,b,c,surface,bank ? bankSpread : wholeSpread);
-        if(!ice || (a.z+b.z+c.z)/3.f>*ice) continue;
+        if(!ice || (a.z+b.z+c.z)/3.f>*ice || !crossable({a,b,c},atBank,*ice,surface,opening)) continue;
         out.lifted[i]=1;
         ++out.count;
         for(auto k:t.corners) top[k]=std::max(top[k],*ice);
@@ -177,6 +216,59 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
     return out;
 }
 
+template<class Surface>
+Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface) {
+    return plan(triangles,corners,surface,[](float,float){ return false; });
+}
+
+// The largest step in height between two linked edges, a-b and c-d, where they
+// lie beside each other: linked edges of two navmeshes need not be equally
+// long. Nothing when they do not lie beside each other at all.
+inline std::optional<float> stepBetween(const Corner& a,const Corner& b,const Corner& c,const Corner& d) {
+    const float dx=b.x-a.x, dy=b.y-a.y, length=dx*dx+dy*dy;
+    const float ex=d.x-c.x, ey=d.y-c.y, other=ex*ex+ey*ey;
+    if(!(length>0.f) || !(other>0.f)) return {};
+    const auto along=[&](const Corner& p){ return ((p.x-a.x)*dx+(p.y-a.y)*dy)/length; };
+    const float s=along(c), t=along(d);
+    const float from=std::max(0.f,std::min(s,t)), to=std::min(1.f,std::max(s,t));
+    if(!(to>from)) return {};
+    float step=0.f;
+    for(const float at:{from,to}) {
+        const float x=a.x+at*dx, y=a.y+at*dy;
+        const float u=std::clamp(((x-c.x)*ex+(y-c.y)*ey)/other,0.f,1.f);
+        step=std::max(step,std::abs(a.z+at*(b.z-a.z)-(c.z+u*(d.z-c.z))));
+    }
+    return step;
+}
+
+// A link of this navmesh to a triangle of another: the other side's edge, as
+// that navmesh stands now, or nothing when it is not loaded.
+struct Link {
+    std::uint16_t triangle{};
+    std::uint8_t edge{};   // from corner `edge` to the next
+    std::optional<std::array<Corner,2>> other;
+};
+// Keeps a link closed while its two sides end at different heights: the
+// triangle this plan moved stays Water, or is made Water, until they agree.
+// Only the side that moved closes, which closes the link both ways; a step the
+// navmeshes came with is not ours. The heights themselves never depend on a
+// link, so two neighbours settle after each has seen the other once.
+inline void closeLinks(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Plan& p,const std::vector<Link>& links) {
+    for(const auto& link:links) {
+        if(link.triangle>=triangles.size() || link.edge>2) continue;
+        const auto& t=triangles[link.triangle];
+        if(t.flags & deletedFlag) continue;
+        const auto i=t.corners[link.edge], j=t.corners[(link.edge+1)%3];
+        if(!p.lifted[link.triangle] && p.height[i]==corners[i].z && p.height[j]==corners[j].z) continue;
+        if(link.other) {
+            const auto step=stepBetween({corners[i].x,corners[i].y,p.height[i]},{corners[j].x,corners[j].y,p.height[j]},(*link.other)[0],(*link.other)[1]);
+            if(step && *step<linkReach) continue;
+        }
+        if(p.lifted[link.triangle]) p.closed[link.triangle]=1;
+        else if(!(t.flags & waterFlag)) p.flooded[link.triangle]=1;
+    }
+}
+
 // The corners the plan moves, with their new heights: every corner whose
 // planned height is not where the original has it (a corner of a raised
 // Water triangle, or one a deep dry triangle carried up with the sheet).
@@ -187,47 +279,77 @@ inline std::vector<std::pair<std::uint16_t,float>> moved(const std::vector<Corne
     return out;
 }
 
-// The pieces an obstacle cut of the engine's added to a raised navmesh. A
-// cut keeps the triangles it covers and adds the pieces after the old ones,
-// each inside the triangle it was cut from, so a triangle past
-// `triangleCount` (the count when the raise was recorded) whose middle lies
-// inside a lifted triangle is a piece of it: Water again with its parent,
-// and each of its corners past `cornerCount` back at its parent's bed height
-// under it. Pieces of a dry triangle are left as they are.
-inline void adopt(std::vector<Triangle>& triangles,std::vector<Corner>& corners,std::size_t triangleCount,std::size_t cornerCount,
-                  const std::vector<std::uint16_t>& lifted) {
+// The navmesh as its plugin made it, kept from before the first raise and never
+// changed by what the engine cuts or undoes meanwhile.
+struct Base { std::vector<Triangle> triangles; std::vector<Corner> corners; };
+
+// Takes a raise back out of the navmesh as it stands now: every triangle and
+// corner of the base gets its own Water bit and height again, however many
+// there are now. An obstacle cut of the engine's keeps the triangles it covers,
+// deleted, and adds pieces after the old ones; undoing it takes the pieces away
+// again. A piece is found by its place, not its number: all three of its
+// corners lie in its parent and on the parent's plane as that stands now, so a
+// cut in a bridge over the ice is never taken for one in the ice below it. It
+// gets its parent's Water bit, and its new corners the parent's bed heights.
+// Answers whether the navmesh is the base alone, with no cut in it.
+inline bool restore(std::vector<Triangle>& triangles,std::vector<Corner>& corners,const Base& base) {
+    const std::vector<Corner> now=corners;
+    std::vector<std::uint8_t> own(corners.size(),0);
+    for(std::size_t i=0;i<corners.size() && i<base.corners.size();++i)
+        if(corners[i].x==base.corners[i].x && corners[i].y==base.corners[i].y) { own[i]=1; corners[i].z=base.corners[i].z; }
     const auto valid=[&](const Triangle& t){ return std::ranges::all_of(t.corners,[&](auto c){ return c<corners.size(); }); };
-    for(std::size_t i=triangleCount;i<triangles.size();++i) {
+    const auto ours=[&](std::size_t i) {
+        return i<base.triangles.size() && i<triangles.size() && triangles[i].corners==base.triangles[i].corners && valid(triangles[i]) &&
+               std::ranges::all_of(triangles[i].corners,[&](auto c){ return own[c]!=0; });
+    };
+    const auto water=[](Triangle& t,const Triangle& from){ t.flags=static_cast<std::uint16_t>((t.flags & ~waterFlag) | (from.flags & waterFlag)); };
+    bool whole=corners.size()>=base.corners.size() && triangles.size()>=base.triangles.size();
+    std::vector<std::uint16_t> parents;
+    for(std::size_t i=0;i<triangles.size();++i)
+        if(ours(i)) { water(triangles[i],base.triangles[i]); parents.push_back(static_cast<std::uint16_t>(i)); }
+    for(std::size_t i=0;i<triangles.size();++i) {
         auto& piece=triangles[i];
+        if(ours(i)) continue;
+        whole=false;
         if(!valid(piece)) continue;
-        const auto& a=corners[piece.corners[0]];
-        const auto& b=corners[piece.corners[1]];
-        const auto& c=corners[piece.corners[2]];
-        const float x=(a.x+b.x+c.x)/3.f, y=(a.y+b.y+c.y)/3.f;
-        for(auto parent:lifted) {
-            if(parent>=triangleCount || parent>=triangles.size() || !valid(triangles[parent])) continue;
-            const auto& p0=corners[triangles[parent].corners[0]];
-            const auto& p1=corners[triangles[parent].corners[1]];
-            const auto& p2=corners[triangles[parent].corners[2]];
+        // The weights of a point in a parent; all three in [0, 1] = inside it.
+        const auto weights=[&](const Triangle& parent,const Corner& at) {
+            const auto& p0=now[parent.corners[0]];
+            const auto& p1=now[parent.corners[1]];
+            const auto& p2=now[parent.corners[2]];
             const float area=(p1.x-p0.x)*(p2.y-p0.y)-(p2.x-p0.x)*(p1.y-p0.y);
-            if(!std::isfinite(area) || area==0.f) continue;
-            // The weights of a point in the parent; all three in [0, 1] = inside it.
-            const auto weights=[&](float px,float py) {
-                const float w1=((px-p0.x)*(p2.y-p0.y)-(p2.x-p0.x)*(py-p0.y))/area;
-                const float w2=((p1.x-p0.x)*(py-p0.y)-(px-p0.x)*(p1.y-p0.y))/area;
-                return std::array<float,3>{1.f-w1-w2,w1,w2};
-            };
-            const auto w=weights(x,y);
-            if(std::ranges::any_of(w,[](float v){ return v<0.f || v>1.f; })) continue;
-            piece.flags|=waterFlag;
-            for(auto k:piece.corners) {
-                if(k<cornerCount) continue;
-                const auto u=weights(corners[k].x,corners[k].y);
-                corners[k].z=u[0]*p0.z+u[1]*p1.z+u[2]*p2.z;
+            const float w1=((at.x-p0.x)*(p2.y-p0.y)-(p2.x-p0.x)*(at.y-p0.y))/area;
+            const float w2=((p1.x-p0.x)*(at.y-p0.y)-(at.x-p0.x)*(p1.y-p0.y))/area;
+            return std::array<float,3>{1.f-w1-w2,w1,w2};
+        };
+        // The deleted triangle the piece lies flattest on; a live one only
+        // where no deleted one fits.
+        std::optional<std::uint16_t> best;
+        bool bestDeleted=false;
+        float bestOff=0.f;
+        for(const auto parent:parents) {
+            const bool gone=(triangles[parent].flags & deletedFlag)!=0;
+            if(bestDeleted && !gone) continue;
+            float off=0.f;
+            for(const auto c:piece.corners) {
+                const auto w=weights(triangles[parent],now[c]);
+                if(!std::ranges::all_of(w,[](float v){ return v>=-.01f && v<=1.01f; })) { off=std::numeric_limits<float>::infinity(); break; }
+                const auto& k=triangles[parent].corners;
+                off=std::max(off,std::abs(now[c].z-(w[0]*now[k[0]].z+w[1]*now[k[1]].z+w[2]*now[k[2]].z)));
             }
-            break;
+            if(!(off<=pieceReach) || (best && bestDeleted==gone && off>=bestOff)) continue;
+            best=parent; bestDeleted=gone; bestOff=off;
+        }
+        if(!best) continue;
+        water(piece,base.triangles[*best]);
+        for(const auto c:piece.corners) {
+            if(own[c]) continue;
+            const auto w=weights(triangles[*best],now[c]);
+            const auto& k=base.triangles[*best].corners;
+            corners[c].z=w[0]*base.corners[k[0]].z+w[1]*base.corners[k[1]].z+w[2]*base.corners[k[2]].z;
         }
     }
+    return whole;
 }
 
 // The flags a triangle gets in the new copy: only the Water bit is ours. Every

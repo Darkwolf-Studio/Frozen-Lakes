@@ -103,7 +103,7 @@ int main() {
 
     const auto seam=[](float x,float) -> std::optional<float> {
         if(x>=0 && x<500) return 612.f;
-        if(x>=500 && x<1000) return 700.f;
+        if(x>=500 && x<=1000) return 700.f;
         return {};
     };
     p=plan(triangles,corners,seam);
@@ -113,21 +113,110 @@ int main() {
     distant[6].x=2e12f;
     check(plan(triangles,distant,ice).valid,"a triangle of any size is judged with a bounded number of points");
 
-    // An obstacle cut while raised: triangle 4 (lifted) keeps its place and
-    // two pieces of it are added after the old triangles, with a new corner 12
-    // made at the ice top; the original's corners are already back at the bed.
-    std::vector<Corner> cutCorners=corners;
-    cutCorners.push_back({433,33,612});
-    std::vector<Triangle> cut=triangles;
-    cut.push_back({{4,6,12},0});
-    cut.push_back({{6,5,12},0});
-    cut.push_back({{0,2,1},0});
-    adopt(cut,cutCorners,triangles.size(),corners.size(),{2,3,4,5,6,7});
-    check((cut[10].flags & W) && (cut[11].flags & W),"the pieces a cut added to a lifted triangle are Water again with it");
-    check(std::abs(cutCorners[12].z-400.f)<.01f,"a corner a cut added goes back to its parent's bed height");
-    check(!(cut[12].flags & W),"a piece that lies in no lifted triangle is left as it is");
-    p=plan(cut,cutCorners,ice);
-    check(p.valid && p.lifted[10] && p.lifted[11] && p.height[12]==612,"the pieces rise again with the sheet");
+    // An obstacle cut while raised: triangle 4 (lifted) is deleted and two
+    // pieces of it are added after the old triangles, with a new corner 12 made
+    // at the ice top, under a bridge at z 1000 cut at the very same place.
+    const auto near=[](float a,float b){ return std::abs(a-b)<.01f; };
+    std::vector<Corner> deckCorners=corners;
+    std::vector<Triangle> deck=triangles;
+    for(int i:{4,5,6}) deckCorners.push_back({corners[i].x,corners[i].y,1000});
+    deck.push_back({{12,14,13},0});
+    const Base base{deck,deckCorners};
+    p=plan(deck,deckCorners,ice);
+    check(p.valid && p.lifted[4] && !p.lifted[10] && p.height[12]==1000,"a bridge over the ice stays as it is");
+    std::vector<Triangle> up=deck;
+    std::vector<Corner> upCorners=deckCorners;
+    const auto raise=[&](const Plan& how) {
+        for(std::size_t i=0;i<up.size();++i) up[i].flags=flagsFor(up[i].flags,(base.triangles.size()>i ? base.triangles[i].flags : up[i].flags) & W,how.walks(i),how.flooded[i]!=0);
+        for(std::size_t i=0;i<upCorners.size();++i) upCorners[i].z=how.height[i];
+    };
+    raise(p);
+    const std::vector<Triangle> whole=up;
+    const std::vector<Corner> wholeCorners=upCorners;
+    up[4].flags|=deletedFlag;
+    up[10].flags|=deletedFlag;
+    upCorners.push_back({433,33,612});
+    upCorners.push_back({433,33,1000});
+    up.push_back({{4,6,15},0});
+    up.push_back({{6,5,15},0});
+    up.push_back({{12,14,16},0});
+    up.push_back({{14,13,16},0});
+    std::vector<Triangle> back=up;
+    std::vector<Corner> backCorners=upCorners;
+    check(!restore(back,backCorners,base),"a cut navmesh is not its base alone");
+    check((back[11].flags & W) && (back[12].flags & W),"the pieces of a cut in the ice are Water again with their parent");
+    check(near(backCorners[15].z,400),"a corner a cut added goes back to its parent's bed height");
+    check(!(back[13].flags & W) && !(back[14].flags & W) && near(backCorners[16].z,1000),
+          "the pieces of a cut in a bridge at the same place stay dry and up on the bridge");
+    for(std::size_t i=0;i<deckCorners.size();++i) check(backCorners[i].z==deckCorners[i].z,"every corner of the base gets its own height back");
+    p=plan(back,backCorners,ice);
+    check(p.valid && p.lifted[11] && p.lifted[12] && p.height[15]==612 && p.height[16]==1000,"the pieces rise again with the sheet, the bridge does not");
+
+    // The cut is undone: the lists are shorter than when the pieces were
+    // raised, and the parent is live again.
+    up=whole;
+    upCorners=wholeCorners;
+    check(restore(up,upCorners,base),"an undone cut leaves the base alone");
+    for(std::size_t i=0;i<deck.size();++i) check(up[i].flags==deck[i].flags,"every triangle gets its own flags back after an undone cut");
+    for(std::size_t i=0;i<deckCorners.size();++i) check(upCorners[i].z==deckCorners[i].z,"every corner is back on the bed after an undone cut");
+    // Every Water triangle cut away for a moment: still known as raised.
+    up=whole;
+    upCorners=wholeCorners;
+    for(std::size_t i=0;i<triangles.size();++i) if(triangles[i].flags & W) up[i].flags|=deletedFlag;
+    restore(up,upCorners,base);
+    check((up[4].flags & W) && upCorners[4].z==400,"a raise is taken back while its triangles are deleted too");
+    // Another cut after the first takes the same numbers for other pieces.
+    up=whole;
+    upCorners=wholeCorners;
+    up[5].flags|=deletedFlag;
+    upCorners.push_back({566,66,612});
+    up.push_back({{5,6,15},0});
+    const Base cutWhenRaised{back,backCorners};
+    check(!restore(up,upCorners,cutWhenRaised) && near(upCorners[15].z,400) && (up[11].flags & W),
+          "a piece is known by where it lies, not by its number");
+
+    // A 100-unit edge wholly inside an opening, between two triangles whose
+    // own points all bear.
+    const std::vector<Corner> pair{{0,0,400},{0,100,400},{900,50,400},{-900,50,400}};
+    const std::vector<Triangle> halves{{{0,2,1},W},{{0,1,3},W}};
+    const auto everywhere=[](float,float){ return std::optional<float>{612.f}; };
+    const auto slot=[](float x,float y){ return std::abs(x)<8 && y>-10 && y<110; };
+    check(plan(halves,pair,everywhere).count==2,"two triangles under unbroken ice rise");
+    check(plan(halves,pair,everywhere,slot).count==0,"an opening over the edge between them keeps both off the paths");
+    const auto slotted=[&](float x,float y){ return slot(x,y) ? std::optional<float>{} : std::optional<float>{612.f}; };
+    check(plan(halves,pair,slotted).count==0,"so does ice that does not bear along the edge");
+    // At the shore an opening counts where missing ice does not.
+    const auto shoreHole=[](float x,float y){ return x>5 && x<45 && y>-10 && y<110; };
+    const auto late=[](float x,float){ return x>=45 && x<1000 ? std::optional<float>{612.f} : std::optional<float>{}; };
+    p=plan(triangles,corners,late);
+    check(p.lifted[2],"ice that starts a little off the bank still leads ashore");
+    p=plan(triangles,corners,late,shoreHole);
+    check(!p.lifted[2] && !p.lifted[3] && p.lifted[4],"a hole at the bank closes the way ashore there");
+
+    // Ilinalta, fully frozen: 000FE28A triangle 278 and 0010FC45 triangle 151
+    // meet at y -53248 from x -41600 to -41014.5, the one raised to 612, the
+    // other a dry shelf left at 360 to 389.3.
+    const std::vector<Corner> north{{-41600,-53248,360},{-41014.5f,-53248,389.3f},{-41300,-52900,380}};
+    const std::vector<Triangle> raisedSide{{{0,1,2},std::uint16_t(W|1)}};
+    const std::array<Corner,2> shelfEdge{Corner{-41014.5f,-53248,389.3f},Corner{-41600,-53248,360}};
+    p=plan(raisedSide,north,everywhere);
+    check(p.lifted[0] && p.walks(0),"the lake side rises");
+    Plan linked=p;
+    closeLinks(raisedSide,north,linked,{{0,0,shelfEdge}});
+    check(linked.lifted[0] && !linked.walks(0) && linked.height[0]==612,"a link whose far side lies 252 units lower is kept closed");
+    const std::array<Corner,2> shelfRaised{Corner{-41014.5f,-53248,612},Corner{-41600,-53248,612}};
+    linked=p;
+    closeLinks(raisedSide,north,linked,{{0,0,shelfRaised}});
+    check(linked.walks(0),"it opens once both sides end at one height");
+    linked=p;
+    closeLinks(raisedSide,north,linked,{{0,0,{}}});
+    check(!linked.walks(0),"a link to a navmesh that is not loaded stays closed");
+    const std::vector<Triangle> drySide{{{0,1,2},1}};
+    p=plan(drySide,north,[](float,float){ return std::optional<float>{}; });
+    closeLinks(drySide,north,p,{{0,0,shelfRaised}});
+    check(!p.flooded[0],"the side that never moved is left alone: the raised side closes the link for both");
+    check(near(*stepBetween({0,0,612},{600,0,612},{900,0,612},{300,0,400}),212),"edges that only partly lie beside each other are compared where they do");
+    check(!stepBetween({0,0,612},{100,0,612},{200,0,612},{300,0,612}),"edges that do not lie beside each other have no step");
 
     // A rock of two dry triangles on the bed whose shared corner touches no
     // Water triangle: the raise is carried across it, so no pit is left.

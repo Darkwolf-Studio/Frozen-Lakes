@@ -1799,7 +1799,11 @@ namespace
         }
         updatePressure(pc,pos,now);
         updateShore(space,now);
-        lake_paths::sync(space,[](float x,float y){ return shoreSurface(x,y); },iceGeneration);
+        lake_paths::sync(space,{[](float x,float y){ return shoreSurface(x,y); },[](float x,float y) {
+            const Tile at{axis(x),axis(y)};
+            const auto sheet=live.find({at,1});
+            return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);
+        }},iceGeneration);
     }
     void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
         const auto epoch=generation.load();

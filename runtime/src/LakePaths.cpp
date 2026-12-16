@@ -109,17 +109,13 @@ namespace {
         func(array,&byValue);
     }
 
-    // What a raised navmesh was before: which triangles lost the Water flag,
-    // which dry ones gained it, and the heights its moved corners had. Only
-    // raised navmeshes are kept; every other loaded navmesh is its own original.
+    // What a raised navmesh was before the first raise: its own triangles and
+    // corners, kept apart from whatever the engine cuts into it meanwhile. Only
+    // navmeshes that carry a raise, or a cut made while they did, are kept;
+    // every other loaded navmesh is its own original.
     struct Raised {
         RE::FormID cell{};
-        // The navmesh's size when the raise was recorded: what an obstacle cut
-        // of the engine's adds later comes after it (LakePathsModel.h, adopt).
-        std::size_t triangleCount{},cornerCount{};
-        std::vector<std::uint16_t> triangles;
-        std::vector<std::uint16_t> flooded;
-        std::vector<std::pair<std::uint16_t,float>> corners;
+        Base base;
     };
     std::unordered_map<RE::FormID,Raised> raised;
     // The navmesh object each was last brought in line as, with the ice it was
@@ -179,6 +175,16 @@ namespace {
     std::uint64_t seenGeneration{~0ull};
     std::chrono::steady_clock::time_point generationMoved{},firstPending{};
 
+    // The loaded navmeshes, held for one sync: where the far side of a link
+    // is read. A swap puts the copy in its original's place.
+    std::unordered_map<RE::FormID,Count> loaded;
+    // Navmeshes linked to one whose heights just changed: each is looked at
+    // again, as a link closed for a step may open now, or the other way round.
+    std::unordered_set<RE::FormID> relink;
+    // Navmeshes with a link to one that was not loaded: it can load without
+    // the ice or the navmesh changing, so every new round plans them again.
+    std::unordered_set<RE::FormID> farSide;
+
     // Every state of this file, for whichever thread calls in. The engine's
     // locks are only ever taken inside it, never the other way round.
     std::mutex state;
@@ -205,6 +211,7 @@ namespace {
         std::vector<Triangle> triangles;
         std::vector<Corner> corners;
         bool water{};
+        bool whole{true};   // no cut of the engine's in it
     };
     // The navmesh as its plugin made it: the object as it is now, with what a
     // raise of ours changed taken back out. The record is read whether or not
@@ -216,22 +223,7 @@ namespace {
         o.triangles.reserve(mesh->triangles.size());
         for(const auto& t:mesh->triangles)
             o.triangles.push_back({{t.vertices[0],t.vertices[1],t.vertices[2]},t.triangleFlags.underlying()});
-        if(r) {
-            for(auto i:r->triangles) {
-                if(i>=o.triangles.size()) return false;
-                o.triangles[i].flags|=waterFlag;
-            }
-            for(auto i:r->flooded) {
-                if(i>=o.triangles.size()) return false;
-                o.triangles[i].flags&=static_cast<std::uint16_t>(~waterFlag);
-            }
-            for(const auto& [i,z]:r->corners) {
-                if(i>=o.corners.size()) return false;
-                o.corners[i].z=z;
-            }
-            if(o.triangles.size()>r->triangleCount || o.corners.size()>r->cornerCount)
-                adopt(o.triangles,o.corners,r->triangleCount,r->cornerCount,r->triangles);
-        }
+        if(r) o.whole=restore(o.triangles,o.corners,r->base);
         for(const auto& t:o.triangles) {
             if(std::ranges::any_of(t.corners,[&](auto c){ return c>=o.corners.size(); })) return false;
             if(!(t.flags & deletedFlag) && (t.flags & waterFlag)) o.water=true;
@@ -241,20 +233,51 @@ namespace {
     bool matches(const RE::NavMesh* mesh,const Original& o,const Plan& p) {
         for(std::size_t i=0;i<o.triangles.size();++i) {
             const bool nowWater=(mesh->triangles[static_cast<std::uint32_t>(i)].triangleFlags.underlying() & waterFlag)!=0;
-            const bool wantWater=(o.triangles[i].flags & waterFlag) ? !p.lifted[i] : p.flooded[i]!=0;
+            const bool wantWater=(o.triangles[i].flags & waterFlag) ? !p.walks(i) : p.flooded[i]!=0;
             if(nowWater!=wantWater) return false;
         }
         for(std::size_t i=0;i<o.corners.size();++i)
             if(mesh->vertices[static_cast<std::uint32_t>(i)].location.z!=p.height[i]) return false;
         return true;
     }
+    // The record is let go only once the navmesh is its own original again:
+    // nothing raised, nothing flooded, and no cut left that was made in a raised
+    // one, as undoing it can bring raised triangles back.
     void remember(RE::FormID id,RE::FormID cell,const Original& o,const Plan& p) {
-        if(!p.count && std::ranges::none_of(p.flooded,[](auto f){ return f!=0; })) { raised.erase(id); return; }
-        Raised r{cell,o.triangles.size(),o.corners.size()};
-        for(std::size_t i=0;i<p.lifted.size();++i) if(p.lifted[i]) r.triangles.push_back(static_cast<std::uint16_t>(i));
-        for(std::size_t i=0;i<p.flooded.size();++i) if(p.flooded[i]) r.flooded.push_back(static_cast<std::uint16_t>(i));
-        for(const auto& [i,z]:moved(o.corners,p)) r.corners.emplace_back(i,o.corners[i].z);
-        raised.insert_or_assign(id,std::move(r));
+        const bool changed=p.count || std::ranges::any_of(p.flooded,[](auto f){ return f!=0; }) || !moved(o.corners,p).empty();
+        const auto known=raised.find(id);
+        if(known!=raised.end()) {
+            if(!changed && o.whole) raised.erase(known);
+            else known->second.cell=cell;
+        } else if(changed) raised.emplace(id,Raised{cell,Base{o.triangles,o.corners}});
+    }
+    // The links of a navmesh to others, with the far edge as it stands now.
+    std::vector<Link> linksOf(const RE::NavMesh* mesh,std::vector<RE::FormID>* others=nullptr) {
+        std::vector<Link> out;
+        for(std::uint32_t i=0;i<mesh->triangles.size();++i) {
+            const auto& t=mesh->triangles[i];
+            for(std::uint8_t e=0;e<3;++e) {
+                if(!(t.triangleFlags.underlying() & (1u<<e)) || t.triangles[e]>=mesh->extraEdgeInfo.size()) continue;
+                const auto& info=mesh->extraEdgeInfo[t.triangles[e]];
+                if(info.type.get()!=RE::EDGE_EXTRA_INFO_TYPE::kPortal) continue;
+                if(others) others->push_back(info.portal.otherMeshID);
+                Link link{static_cast<std::uint16_t>(i),e,{}};
+                const auto behind=loaded.find(info.portal.otherMeshID);
+                const auto* other=behind==loaded.end() ? nullptr : behind->second.get();
+                const auto k=info.portal.edgeIndex;
+                if(other && info.portal.triangle<other->triangles.size() && k>=0 && k<3) {
+                    const auto& f=other->triangles[info.portal.triangle];
+                    const auto a=f.vertices[k], b=f.vertices[(k+1)%3];
+                    if(a<other->vertices.size() && b<other->vertices.size()) {
+                        const auto& u=other->vertices[a].location;
+                        const auto& v=other->vertices[b].location;
+                        link.other={Corner{u.x,u.y,u.z},Corner{v.x,v.y,v.z}};
+                    }
+                }
+                out.push_back(link);
+            }
+        }
+        return out;
     }
     // restoreFailed: a navmesh carrying a raise of ours could not be changed
     // now (a put-back, or a raise taken back over a new hole). batch: a swap
@@ -263,9 +286,15 @@ namespace {
 
     // Makes the navmesh of `cell` match the ice (`surface` null = put back).
     // Returns false when it could not be done now and is to be tried again.
-    // `mesh` is held by the caller from the moment it was read off the cell.
-    bool reconcile(RE::TESObjectCELL* cell,RE::NavMesh* mesh,const Surface* surface,Tally& tally) {
-        const auto id=mesh->GetFormID();
+    // `mesh` is held by the caller from the moment it was read off the cell,
+    // `id` was read with it under the obstacle lock: an engine swap since then
+    // has given the ID to another navmesh, and that one is looked at next.
+    bool reconcile(RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Ice* ice,Tally& tally) {
+        {
+            RE::BSReadLockGuard obstacles{*obstacleLock()};
+            if(mesh->GetFormID()!=id) { planned.erase(id); return false; }
+        }
+        const Surface* surface=ice ? &ice->surface : nullptr;
         // A copy of the engine's that has not yet taken its form ID is never
         // taken for a navmesh to raise.
         if(!id) return true;
@@ -284,10 +313,18 @@ namespace {
         const auto again=[&]{ planned.erase(id); if(record) tally.restoreFailed=true; return false; };
         const auto done=[&](const RE::NavMesh* live){ planned.insert_or_assign(id,Planned{live,now.generation,now.inside}); return true; };
         Original o;
-        if(!original(mesh,record,o)) { warnOnce(id,"its triangle or corner list does not match what was raised"); return done(mesh); }
-        if(!o.water) { raised.erase(id); return done(mesh); }
+        if(!original(mesh,record,o)) { warnOnce(id,"a triangle of it names a corner it does not have"); return record ? again() : done(mesh); }
+        // A raised navmesh whose Water triangles are all cut away for now is
+        // still brought in line: undoing the cut brings them back.
+        if(!o.water && !record) return done(mesh);
         const auto none=[](float,float){ return std::optional<float>{}; };
-        const Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface) : plan(o.triangles,o.corners,none);
+        Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface,ice->opening) : plan(o.triangles,o.corners,none);
+        farSide.erase(id);
+        if(p.valid && surface) {
+            const auto links=linksOf(mesh);
+            closeLinks(o.triangles,o.corners,p,links);
+            if(p.count && std::ranges::any_of(links,[](const Link& link){ return !link.other; })) farSide.insert(id);
+        }
         if(!p.valid) { warnOnce(id,"its corners are not finite"); return done(mesh); }
         if(matches(mesh,o,p)) { remember(id,cell->GetFormID(),o,p); return done(mesh); }
         auto* info=infoOf(id);
@@ -301,14 +338,16 @@ namespace {
         copyInto(mesh,copy);
         if(copy->triangles.size()!=o.triangles.size() || copy->vertices.size()!=o.corners.size()) {
             warnOnce(id,"the engine's copy came out a different size");
-            return done(mesh);
+            return record ? again() : done(mesh);
         }
         float highest=-std::numeric_limits<float>::infinity();
         for(std::size_t i=0;i<o.triangles.size();++i) {
             auto& t=copy->triangles[static_cast<std::uint32_t>(i)];
-            const auto flags=flagsFor(t.triangleFlags.underlying(),(o.triangles[i].flags & waterFlag)!=0,p.lifted[i]!=0,p.flooded[i]!=0);
+            const auto flags=flagsFor(t.triangleFlags.underlying(),(o.triangles[i].flags & waterFlag)!=0,p.walks(i),p.flooded[i]!=0);
             t.triangleFlags=static_cast<RE::BSNavmeshTriangle::TriangleFlag>(flags);
         }
+        bool heights=false;
+        for(std::size_t i=0;i<o.corners.size();++i) heights|=mesh->vertices[static_cast<std::uint32_t>(i)].location.z!=p.height[i];
         // Every corner gets its planned height: a moved one its new height,
         // every other one the height its original has.
         for(std::size_t i=0;i<o.corners.size();++i) copy->vertices[static_cast<std::uint32_t>(i)].location.z=p.height[i];
@@ -376,6 +415,12 @@ namespace {
             return true;
         }
         remember(id,cell->GetFormID(),o,p);
+        if(surface || !loaded.empty()) loaded.insert_or_assign(id,made);
+        if(heights) {
+            std::vector<RE::FormID> others;
+            linksOf(copy,&others);
+            for(const auto other:others) if(other!=id) { planned.erase(other); relink.insert(other); }
+        }
         if(p.count) { ++tally.raisedMeshes; tally.triangles+=static_cast<unsigned>(p.count); }
         else ++tally.restoredMeshes;
         return done(copy);
@@ -416,8 +461,9 @@ namespace {
         for(const auto& [id,cellID]:all) {
             const auto [cell,mesh]=find(id,cellID);
             if(!cell || !mesh) { raised.erase(id); planned.erase(id); continue; }
-            if(!reconcile(cell,static_cast<RE::NavMesh*>(mesh.get()),nullptr,tally)) ++left;
+            if(!reconcile(cell,static_cast<RE::NavMesh*>(mesh.get()),id,nullptr,tally)) ++left;
         }
+        relink.clear();
         release();
         return left;
     }
@@ -437,7 +483,7 @@ namespace {
 #endif
 }
 
-void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surface& surface,[[maybe_unused]] std::uint64_t iceGeneration) {
+void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& ice,[[maybe_unused]] std::uint64_t iceGeneration) {
 #ifndef FROZEN_LAKES_VR_ONLY
     if(!world) return;
     const std::scoped_lock guard{state};
@@ -468,25 +514,28 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surfa
     if(moved || iceSettled || !round.open) {
         round=Round{true,moved || iceSettled};
         ++rounds;
+        for(const auto id:farSide) planned.erase(id);
     }
     Tally tally;
     bool unfinished=false;
     // At least one navmesh not yet visited this round is brought in line in
     // every update, however long the listing took, so the round always ends.
     unsigned handled=0;
-    const auto step=[&](RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Surface* ice) {
+    const auto step=[&](RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Ice* on) {
         if(unfinished || round.visited.contains(id)) return;
         if(handled && std::chrono::steady_clock::now()-started>=budget) { unfinished=true; return; }
         ++handled;
         round.visited.insert(id);
         visitedIn.insert_or_assign(id,rounds);
-        round.again|=!reconcile(cell,mesh,ice,tally);
+        round.again|=!reconcile(cell,mesh,id,on,tally);
     };
     std::unordered_set<RE::FormID> seen;
     // A swap adds to and removes from the cell's array, so the navmeshes are
     // listed first, each held from the moment it is read, and reconciled from
     // the list.
-    struct Entry { RE::TESObjectCELL* cell; Count mesh; bool inside; };
+    // The form IDs are read here too: a swap of the engine's can take one away
+    // from its navmesh at any time after the lock is let go.
+    struct Entry { RE::TESObjectCELL* cell; Count mesh; RE::FormID id; bool inside; };
     std::vector<Entry> list;
     {
         // Each array is read under the obstacle lock (a form ID is given only
@@ -503,23 +552,22 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surfa
             if(!array) return;
             RE::BSReadLockGuard arrays{*arrayLock()};
             for(const auto& entry:array->navMeshes)
-                if(auto* mesh=entry.get()) list.push_back({cell,Count{mesh},inside});
+                if(auto* mesh=entry.get()) list.push_back({cell,Count{mesh},mesh->GetFormID(),inside});
         });
     }
+    loaded.clear();
+    for(const auto& e:list) if(e.id) loaded.insert_or_assign(e.id,e.mesh);
     // First every navmesh that carries a raise or leaves the ring (taking a
     // raise off open water never waits behind new raises), then the rest;
     // within each, the ones visited longest ago first.
     const auto order=[&](const Entry& e) {
-        const auto id=static_cast<RE::NavMesh*>(e.mesh.get())->GetFormID();
-        const auto last=visitedIn.find(id);
-        return std::pair{e.inside && !raised.contains(id),last==visitedIn.end() ? 0ull : last->second};
+        const auto last=visitedIn.find(e.id);
+        return std::pair{e.inside && !raised.contains(e.id),last==visitedIn.end() ? 0ull : last->second};
     };
     std::ranges::stable_sort(list,[&](const Entry& a,const Entry& b){ return order(a)<order(b); });
     for(const auto& e:list) {
-        auto* mesh=static_cast<RE::NavMesh*>(e.mesh.get());
-        const auto id=mesh->GetFormID();
-        seen.insert(id);
-        step(e.cell,mesh,id,e.inside?&surface:nullptr);
+        seen.insert(e.id);
+        step(e.cell,static_cast<RE::NavMesh*>(e.mesh.get()),e.id,e.inside ? &ice : nullptr);
     }
     // A raised navmesh whose cell is no longer loaded here is put back too.
     std::vector<std::pair<RE::FormID,RE::FormID>> away;
@@ -530,6 +578,10 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surfa
         if(!cell || !mesh) { raised.erase(id); planned.erase(id); continue; }
         step(cell,static_cast<RE::NavMesh*>(mesh.get()),id,nullptr);
     }
+    loaded.clear();
+    // The neighbours of what changed height are visited once more this round.
+    for(const auto id:relink) if(seen.contains(id) && round.visited.erase(id)) unfinished=true;
+    relink.clear();
     release();
     lastWorld=world->GetFormID(); lastX=at->cellX; lastY=at->cellY; lastReach=reach;
     round.restoreFailed|=tally.restoreFailed;
@@ -551,6 +603,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Surfa
         std::erase_if(planned,gone);
         std::erase_if(visitedIn,gone);
         std::erase_if(refused,gone);
+        std::erase_if(farSide,[&](const auto id){ return !seen.contains(id); });
         round.open=false;
     }
     if(tally.raisedMeshes || tally.restoredMeshes) {
@@ -568,6 +621,7 @@ void restoreAll([[maybe_unused]] const char* why) {
     refused.clear();
     stuck.clear();
     planned.clear();
+    farSide.clear();
     visitedIn.clear();
     round=Round{};
     // The next sync raises again wherever the player is, even in the same
