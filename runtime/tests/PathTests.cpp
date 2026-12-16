@@ -202,18 +202,31 @@ int main() {
     p=plan(raisedSide,north,everywhere);
     check(p.lifted[0] && p.walks(0),"the lake side rises");
     Plan linked=p;
-    closeLinks(raisedSide,north,linked,{{0,0,shelfEdge}});
+    closeLinks(raisedSide,north,linked,{{0,0,true,{shelfEdge}}});
     check(linked.lifted[0] && !linked.walks(0) && linked.height[0]==612,"a link whose far side lies 252 units lower is kept closed");
     const std::array<Corner,2> shelfRaised{Corner{-41014.5f,-53248,612},Corner{-41600,-53248,612}};
     linked=p;
-    closeLinks(raisedSide,north,linked,{{0,0,shelfRaised}});
+    closeLinks(raisedSide,north,linked,{{0,0,true,{shelfRaised}}});
     check(linked.walks(0),"it opens once both sides end at one height");
     linked=p;
-    closeLinks(raisedSide,north,linked,{{0,0,{}}});
+    closeLinks(raisedSide,north,linked,{{0,0,true,{}}});
     check(!linked.walks(0),"a link to a navmesh that is not loaded stays closed");
+    linked=p;
+    closeLinks(raisedSide,north,linked,{{0,0,false,{}}});
+    check(linked.walks(0),"a shore edge with nothing beside it is no link");
+    // One edge beside two of the other navmesh, one raised and one left low:
+    // closed, whichever of the two the game has recorded.
+    const std::array<Corner,2> westHalf{Corner{-41600,-53248,612},Corner{-41300,-53248,612}}, eastHalf{Corner{-41300,-53248,375},Corner{-41014.5f,-53248,389.3f}};
+    for(const auto& sides : {std::vector{westHalf,eastHalf},std::vector{eastHalf,westHalf}}) {
+        linked=p;
+        closeLinks(raisedSide,north,linked,{{0,0,true,sides}});
+        check(!linked.walks(0),"an edge beside a raised and a low one stays closed, in either order");
+    }
+    check(!stepBetween({0,0,612},{600,0,612},{600,0,400},{900,0,400}),"edges that only touch at an end are not beside each other");
+    check(!stepBetween({0,0,612},{600,0,612},{0,50,400},{600,50,400}),"nor are edges that run some way apart");
     const std::vector<Triangle> drySide{{{0,1,2},1}};
     p=plan(drySide,north,[](float,float){ return std::optional<float>{}; });
-    closeLinks(drySide,north,p,{{0,0,shelfRaised}});
+    closeLinks(drySide,north,p,{{0,0,true,{shelfRaised}}});
     check(!p.flooded[0],"the side that never moved is left alone: the raised side closes the link for both");
     check(near(*stepBetween({0,0,612},{600,0,612},{900,0,612},{300,0,400}),212),"edges that only partly lie beside each other are compared where they do");
     check(!stepBetween({0,0,612},{100,0,612},{200,0,612},{300,0,612}),"edges that do not lie beside each other have no step");

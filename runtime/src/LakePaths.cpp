@@ -178,6 +178,10 @@ namespace {
     // The loaded navmeshes, held for one sync: where the far side of a link
     // is read. A swap puts the copy in its original's place.
     std::unordered_map<RE::FormID,Count> loaded;
+    // The border edges of each loaded navmesh, gathered when first asked for in
+    // a sync and again for one that was swapped.
+    struct Border { RE::FormID mesh{}; std::array<Corner,2> edge; };
+    std::vector<Border> borders;
     // Navmeshes linked to one whose heights just changed: each is looked at
     // again, as a link closed for a step may open now, or the other way round.
     std::unordered_set<RE::FormID> relink;
@@ -251,32 +255,46 @@ namespace {
             else known->second.cell=cell;
         } else if(changed) raised.emplace(id,Raised{cell,Base{o.triangles,o.corners}});
     }
-    // The links of a navmesh to others, with the far edge as it stands now.
-    std::vector<Link> linksOf(const RE::NavMesh* mesh,std::vector<RE::FormID>* others=nullptr) {
-        std::vector<Link> out;
+    // Calls `each` with the triangle, the edge and whether the game has a link
+    // there, for every edge no other triangle of the navmesh shares.
+    void forEachBorder(const RE::NavMesh* mesh,const auto& each) {
         for(std::uint32_t i=0;i<mesh->triangles.size();++i) {
             const auto& t=mesh->triangles[i];
             for(std::uint8_t e=0;e<3;++e) {
-                if(!(t.triangleFlags.underlying() & (1u<<e)) || t.triangles[e]>=mesh->extraEdgeInfo.size()) continue;
-                const auto& info=mesh->extraEdgeInfo[t.triangles[e]];
-                if(info.type.get()!=RE::EDGE_EXTRA_INFO_TYPE::kPortal) continue;
-                if(others) others->push_back(info.portal.otherMeshID);
-                Link link{static_cast<std::uint16_t>(i),e,{}};
-                const auto behind=loaded.find(info.portal.otherMeshID);
-                const auto* other=behind==loaded.end() ? nullptr : behind->second.get();
-                const auto k=info.portal.edgeIndex;
-                if(other && info.portal.triangle<other->triangles.size() && k>=0 && k<3) {
-                    const auto& f=other->triangles[info.portal.triangle];
-                    const auto a=f.vertices[k], b=f.vertices[(k+1)%3];
-                    if(a<other->vertices.size() && b<other->vertices.size()) {
-                        const auto& u=other->vertices[a].location;
-                        const auto& v=other->vertices[b].location;
-                        link.other={Corner{u.x,u.y,u.z},Corner{v.x,v.y,v.z}};
-                    }
-                }
-                out.push_back(link);
+                constexpr std::uint16_t none=0xFFFF;
+                const bool linked=(t.triangleFlags.underlying() & (1u<<e)) && t.triangles[e]<mesh->extraEdgeInfo.size() &&
+                    mesh->extraEdgeInfo[t.triangles[e]].type.get()==RE::EDGE_EXTRA_INFO_TYPE::kPortal;
+                if(!linked && t.triangles[e]!=none) continue;
+                const auto a=t.vertices[e], b=t.vertices[(e+1)%3];
+                if(a>=mesh->vertices.size() || b>=mesh->vertices.size()) continue;
+                const auto& u=mesh->vertices[a].location;
+                const auto& v=mesh->vertices[b].location;
+                each(static_cast<std::uint16_t>(i),e,linked,std::array<Corner,2>{Corner{u.x,u.y,u.z},Corner{v.x,v.y,v.z}});
             }
         }
+    }
+    void addBorders(RE::FormID id,const RE::NavMesh* mesh) {
+        forEachBorder(mesh,[&](auto,auto,bool,const std::array<Corner,2>& edge){ borders.push_back({id,edge}); });
+    }
+    // The border of a navmesh with the edges of others beside it, as they stand
+    // now; `neighbours` gets the navmeshes they are of.
+    std::vector<Link> linksOf(RE::FormID id,const RE::NavMesh* mesh,std::unordered_set<RE::FormID>* neighbours=nullptr) {
+        if(borders.empty()) for(const auto& [other,held]:loaded) addBorders(other,static_cast<const RE::NavMesh*>(held.get()));
+        std::vector<Link> out;
+        forEachBorder(mesh,[&](std::uint16_t triangle,std::uint8_t e,bool linked,const std::array<Corner,2>& edge) {
+            Link link{triangle,e,linked,{}};
+            const auto [lowX,highX]=std::minmax(edge[0].x,edge[1].x);
+            const auto [lowY,highY]=std::minmax(edge[0].y,edge[1].y);
+            for(const auto& behind:borders) {
+                const auto& [c,d]=behind.edge;
+                if(behind.mesh==id || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
+                   std::max(c.y,d.y)<lowY-besideReach || std::min(c.y,d.y)>highY+besideReach) continue;
+                if(!stepBetween(edge[0],edge[1],c,d)) continue;
+                link.others.push_back(behind.edge);
+                if(neighbours) neighbours->insert(behind.mesh);
+            }
+            if(linked || !link.others.empty()) out.push_back(std::move(link));
+        });
         return out;
     }
     // restoreFailed: a navmesh carrying a raise of ours could not be changed
@@ -321,9 +339,9 @@ namespace {
         Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface,ice->opening) : plan(o.triangles,o.corners,none);
         farSide.erase(id);
         if(p.valid && surface) {
-            const auto links=linksOf(mesh);
+            const auto links=linksOf(id,mesh);
             closeLinks(o.triangles,o.corners,p,links);
-            if(p.count && std::ranges::any_of(links,[](const Link& link){ return !link.other; })) farSide.insert(id);
+            if(p.count && std::ranges::any_of(links,[](const Link& link){ return link.others.empty(); })) farSide.insert(id);
         }
         if(!p.valid) { warnOnce(id,"its corners are not finite"); return done(mesh); }
         if(matches(mesh,o,p)) { remember(id,cell->GetFormID(),o,p); return done(mesh); }
@@ -416,10 +434,14 @@ namespace {
         }
         remember(id,cell->GetFormID(),o,p);
         if(surface || !loaded.empty()) loaded.insert_or_assign(id,made);
-        if(heights) {
-            std::vector<RE::FormID> others;
-            linksOf(copy,&others);
-            for(const auto other:others) if(other!=id) { planned.erase(other); relink.insert(other); }
+        if(heights && !loaded.empty()) {
+            if(!borders.empty()) {
+                std::erase_if(borders,[&](const Border& border){ return border.mesh==id; });
+                addBorders(id,copy);
+            }
+            std::unordered_set<RE::FormID> neighbours;
+            linksOf(id,copy,&neighbours);
+            for(const auto other:neighbours) { planned.erase(other); relink.insert(other); }
         }
         if(p.count) { ++tally.raisedMeshes; tally.triangles+=static_cast<unsigned>(p.count); }
         else ++tally.restoredMeshes;
@@ -556,6 +578,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         });
     }
     loaded.clear();
+    borders.clear();
     for(const auto& e:list) if(e.id) loaded.insert_or_assign(e.id,e.mesh);
     // First every navmesh that carries a raise or leaves the ring (taking a
     // raise off open water never waits behind new raises), then the rest;
@@ -579,6 +602,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         step(cell,static_cast<RE::NavMesh*>(mesh.get()),id,nullptr);
     }
     loaded.clear();
+    borders.clear();
     // The neighbours of what changed height are visited once more this round.
     for(const auto id:relink) if(seen.contains(id) && round.visited.erase(id)) unfinished=true;
     relink.clear();

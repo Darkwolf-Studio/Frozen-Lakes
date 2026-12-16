@@ -49,6 +49,11 @@ inline constexpr float edgeStep=40.f;
 // and a walker still crosses it: no more than a shore corner may stand off the
 // ice top.
 inline constexpr float linkReach=bankReach;
+// How far apart sideways, and how little overlapping, two edges may be and
+// still lie beside each other. Linked edges of Ilinalta's navmeshes lie on one
+// line within 3 units.
+inline constexpr float besideReach=8.f;
+inline constexpr float besideOverlap=1.f;
 // How far off its parent's plane a corner of a cut piece may lie.
 inline constexpr float pieceReach=8.f;
 
@@ -231,7 +236,9 @@ inline std::optional<float> stepBetween(const Corner& a,const Corner& b,const Co
     const auto along=[&](const Corner& p){ return ((p.x-a.x)*dx+(p.y-a.y)*dy)/length; };
     const float s=along(c), t=along(d);
     const float from=std::max(0.f,std::min(s,t)), to=std::min(1.f,std::max(s,t));
-    if(!(to>from)) return {};
+    if(!((to-from)*std::sqrt(length)>besideOverlap)) return {};
+    const auto aside=[&](const Corner& p){ return std::abs((p.x-a.x)*dy-(p.y-a.y)*dx)/std::sqrt(length); };
+    if(std::max(aside(c),aside(d))>besideReach) return {};
     float step=0.f;
     for(const float at:{from,to}) {
         const float x=a.x+at*dx, y=a.y+at*dy;
@@ -241,15 +248,20 @@ inline std::optional<float> stepBetween(const Corner& a,const Corner& b,const Co
     return step;
 }
 
-// A link of this navmesh to a triangle of another: the other side's edge, as
-// that navmesh stands now, or nothing when it is not loaded.
+// An edge at the border of this navmesh, and every border edge of another that
+// may lie beside it, as those navmeshes stand now. The game records one far
+// triangle for a link and picks it anew at every swap, though a fifth of
+// Ilinalta's linked edges lie beside two or three: judged by the recorded one,
+// each swap gave another answer and so another swap.
 struct Link {
     std::uint16_t triangle{};
     std::uint8_t edge{};   // from corner `edge` to the next
-    std::optional<std::array<Corner,2>> other;
+    bool linked{true};     // the game has a link here, to a navmesh that may not be loaded
+    std::vector<std::array<Corner,2>> others;
 };
 // Keeps a link closed while its two sides end at different heights: the
-// triangle this plan moved stays Water, or is made Water, until they agree.
+// triangle this plan moved stays Water, or is made Water, until they agree
+// with every far edge beside it. A link with none loaded stays closed too.
 // Only the side that moved closes, which closes the link both ways; a step the
 // navmeshes came with is not ours. The heights themselves never depend on a
 // link, so two neighbours settle after each has seen the other once.
@@ -260,10 +272,13 @@ inline void closeLinks(const std::vector<Triangle>& triangles,const std::vector<
         if(t.flags & deletedFlag) continue;
         const auto i=t.corners[link.edge], j=t.corners[(link.edge+1)%3];
         if(!p.lifted[link.triangle] && p.height[i]==corners[i].z && p.height[j]==corners[j].z) continue;
-        if(link.other) {
-            const auto step=stepBetween({corners[i].x,corners[i].y,p.height[i]},{corners[j].x,corners[j].y,p.height[j]},(*link.other)[0],(*link.other)[1]);
-            if(step && *step<linkReach) continue;
-        }
+        bool beside=false, apart=false;
+        for(const auto& other:link.others)
+            if(const auto step=stepBetween({corners[i].x,corners[i].y,p.height[i]},{corners[j].x,corners[j].y,p.height[j]},other[0],other[1])) {
+                beside=true;
+                apart|=!(*step<linkReach);
+            }
+        if(beside ? !apart : !link.linked) continue;
         if(p.lifted[link.triangle]) p.closed[link.triangle]=1;
         else if(!(t.flags & waterFlag)) p.flooded[link.triangle]=1;
     }
