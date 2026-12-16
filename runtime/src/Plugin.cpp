@@ -1038,8 +1038,11 @@ namespace
                     rider=lake_gear::equippedWeight(mountedBy.get());
                     onIce.insert(mountedBy->GetFormID());
                 }
+                const auto low=actor->GetBoundMin(), high=actor->GetBoundMax();
+                const float scale=actor->GetScale();
+                const float volume=(high.x-low.x)*(high.y-low.y)*(high.z-low.z)*scale*scale*scale;
                 const float load=lake_pressure::actorLoad(lake_gear::equippedWeight(actor),race ? race->data.baseMass : 1.f,
-                    race ? static_cast<lake_pressure::Size>(race->data.raceSize.underlying()) : lake_pressure::Size::kMedium,rider);
+                    race ? static_cast<lake_pressure::Size>(race->data.raceSize.underlying()) : lake_pressure::Size::kMedium,rider,volume);
                 return std::pair{load,load};
             });
         }

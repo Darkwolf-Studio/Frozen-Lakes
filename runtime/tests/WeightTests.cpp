@@ -34,6 +34,12 @@ int main() {
     // A mount carries its rider's gear.
     CHECK(std::abs(actorLoad(0.f, 3.5f, Size::kMedium, 55.f) - 1.5f) < 1e-6f);
     // Bad numbers weigh nothing.
+    // Bounds read in game: a hare, a chicken, a troll and a person. Hare and
+    // chicken have base mass 3.5 like the troll.
+    CHECK(actorLoad(0.f, 3.5f, Size::kMedium, 0.f, 11.2f * 37.1f * 26.5f) < .08f);
+    CHECK(actorLoad(0.f, 3.5f, Size::kMedium, 0.f, 18.8f * 34.9f * 35.8f) < .16f);
+    CHECK(std::abs(actorLoad(0.f, 3.5f, Size::kMedium, 0.f, 80.f * 72.f * 128.f) - 1.f) < 1e-6f);
+    CHECK(std::abs(actorLoad(110.f, 1.f, Size::kMedium, 0.f, personVolume) - 1.f) < 1e-6f);
     CHECK(actorLoad(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), Size::kSmall) == 0.f);
 
     // Heavier walkers break more often, never surely.

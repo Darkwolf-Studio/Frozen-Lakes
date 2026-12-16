@@ -49,9 +49,13 @@ enum class Size : std::uint32_t { kSmall, kMedium, kLarge, kExtraLarge };
 // the player at the top of the curve, a giant, mammoth or dragon (4, extra
 // large) twice that, as real ice needs about 20 cm for a horse and 30 cm and
 // more for a mammoth where 5-6 cm holds a person. A mount carries its rider's
-// gear too.
-inline float actorLoad(float equipped,float baseMass,Size size,float riderEquipped=0.0f) {
-    const float mass = std::isfinite(baseMass) ? std::clamp((baseMass - 1.0f) / 2.5f, 0.0f, 1.0f) : 0.0f;
+// gear too. The game gives hares and chickens the base mass of a bear, so a body
+// smaller than a person's adds only its share. bodyVolume is that of the actor's
+// bounds in cubic units, 0 when it is not known.
+constexpr float personVolume = 44.0f * 28.0f * 128.0f;
+inline float actorLoad(float equipped,float baseMass,Size size,float riderEquipped=0.0f,float bodyVolume=0.0f) {
+    const float body = std::isfinite(bodyVolume) && bodyVolume > 0.0f ? std::min(bodyVolume / personVolume, 1.0f) : 1.0f;
+    const float mass = std::isfinite(baseMass) ? std::clamp((baseMass - 1.0f) / 2.5f, 0.0f, 1.0f) * body : 0.0f;
     const float bulk = size == Size::kExtraLarge ? .75f : size == Size::kLarge ? .25f : 0.0f;
     return std::min(heaviestLoad, normalizedWeight(equipped) + mass + bulk + normalizedWeight(riderEquipped));
 }
