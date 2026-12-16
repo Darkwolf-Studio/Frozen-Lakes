@@ -1,3 +1,4 @@
+#include "LakeModel.h"
 #include "LakePressure.h"
 #include <cmath>
 #include <iostream>
@@ -56,6 +57,65 @@ int main() {
     Tracker calm;
     CHECK(calm.stepLoad(0, 0, 0, 1.75f, 0, low, false, 0.f) == Result::none);
     CHECK(calm.stepLoad(330, 0, .5, 1.75f, 0, low, false, 0.f) == Result::none);
-    std::cout << "Actor loads, the danger factor and the player's unchanged curve passed.\n";
+
+    // A break earned by an actor waits for its sheet to be split: a landing on
+    // the tile it hit, a stride's wherever the walker goes, neither for ever
+    // and neither once the danger is 0.
+    Owed owed;
+    CHECK(owed.due(8, 0, 0., 1.f) == Result::none);
+    owed.owe(Result::landing, 8, 0, 0., 5.);
+    CHECK(owed.due(8, 0, 1., 1.f) == Result::landing);
+    owed.owe(Result::landing, 8, 0, 4., 5.);  // asked again: the same deadline
+    CHECK(owed.due(8, 0, 4.9, 1.f) == Result::landing);
+    CHECK(owed.due(8, 0, 5.1, 1.f) == Result::none);
+    owed.owe(Result::landing, 8, 0, 10., 5.);
+    CHECK(owed.due(9, 0, 11., 1.f) == Result::none);
+    owed.owe(Result::walk, 8, 0, 20., 5.);
+    CHECK(owed.due(9, 0, 21., 1.f) == Result::walk);
+    CHECK(owed.due(9, 0, 22., 0.f) == Result::none);
+    CHECK(owed.due(9, 0, 22., 1.f) == Result::none);
+    CHECK(!mayBreak(0.f) && mayBreak(.01f) && mayBreak(3.f));
+
+    // A hole whose time ran out during a wait opens again for whoever is in
+    // it, when asked before the expired damage is erased, and closes once they
+    // have left.
+    using namespace Lake;
+    const Tile hole{3, 4};
+    DamageMap damage;
+    CHECK(strike(damage, hole, 1.f, 10.));
+    CHECK(open(damage, hole, 27.9) && !open(damage, hole, 29.));
+    const auto refresh = [&](double hour) {
+        std::erase_if(damage, [&](const auto& item) { return item.second.until <= hour && residual(item.second, hour) <= 0.f; });
+    };
+    CHECK(!holdOpen(damage, hole, 12.));            // nothing to do while it has time left
+    CHECK(holdOpen(damage, hole, 29.));
+    refresh(29.);
+    CHECK(open(damage, hole, 29.1));
+    CHECK(!holdOpen(damage, {5, 5}, 29.));          // no hole there
+    refresh(29.5);                                  // nobody in it any more
+    CHECK(!open(damage, hole, 29.5) && !damage.contains(hole));
+
+    // The player stands back at (0, 0); a heavy actor's tile lies under a 2x2
+    // sheet from (8, 0). The borrowed split gives it its own tile, and the
+    // sheets join again after it.
+    Heights lake;
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 16; ++x) lake[{x, y}] = 100.f;
+    const Patch coarse{{8, 0}, 2};
+    const auto has = [](const std::vector<Patch>& sheets, Patch p) { return std::ranges::find(sheets, p) != sheets.end(); };
+    BorrowedSplits borrowed;
+    CHECK(has(cover(lake, {}, {0, 0}, 1.), coarse));
+    CHECK(borrowed.request({8, 0}, 0., 6.));
+    CHECK(!borrowed.request({8, 0}, 1., 6.));       // asked again: kept, not new
+    auto fine = cover(lake, {}, {0, 0}, 1., {}, borrowed.with({}));
+    CHECK(!has(fine, coarse));
+    for (const Tile t : {Tile{8, 0}, Tile{9, 0}, Tile{8, 1}, Tile{9, 1}}) CHECK(has(fine, {t, 1}));
+    CHECK(!borrowed.release(6.5));
+    CHECK(borrowed.release(7.));
+    CHECK(has(cover(lake, {}, {0, 0}, 1., {}, borrowed.with({})), coarse));
+    // A group asks for a few at a time, never the whole lake.
+    int granted = 0;
+    for (int x = 0; x < 16; ++x) granted += borrowed.request({x, 7}, 20., 6.);
+    CHECK(granted == int(BorrowedSplits::most));
+    std::cout << "Actor loads, the danger factor, waiting breaks, occupied holes and borrowed splits passed.\n";
     return 0;
 }

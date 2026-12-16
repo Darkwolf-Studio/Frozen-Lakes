@@ -18,6 +18,8 @@ inline float normalizedWeight(float equipped) {
 // gives way under weight). No chance passes 95 %.
 constexpr float heaviestLoad = 2.0f;
 constexpr float surestBreak = .95f;
+// At 0 the ice never gives way under weight, a break already on its way included.
+inline bool mayBreak(float danger) { return !std::isfinite(danger) || danger > 0.0f; }
 inline float walkChanceLoad(float load,bool weakened=false,float danger=1.f) {
     load = std::isfinite(load) ? std::clamp(load, 0.0f, heaviestLoad) : 0.0f;
     danger = std::isfinite(danger) ? std::max(danger, 0.0f) : 1.0f;
@@ -61,6 +63,25 @@ inline float weaponWeight(std::uint32_t right, float rightWeight, std::uint32_t 
     if (right && right == left && occupiesBothHands) return std::max(rightWeight, leftWeight);
     return rightWeight + leftWeight;
 }
+
+// A break an actor earned that must wait: for the coarse sheet under it to be
+// split, or for room in this update's share of new sheets. A landing belongs to
+// the tile it hit; a stride's break follows the walker, as a deferred one does.
+struct Owed {
+    Result event{Result::none};
+    int x{}, y{};
+    double until{};
+    void owe(Result what, int tileX, int tileY, double now, double hold) {
+        if (event == Result::none) until = now + hold;
+        event = what; x = tileX; y = tileY;
+    }
+    Result due(int tileX, int tileY, double now, float danger) {
+        if (event != Result::none && (now > until || !mayBreak(danger) ||
+            (event == Result::landing && (x != tileX || y != tileY)))) event = Result::none;
+        return event;
+    }
+    void clear() { event = Result::none; }
+};
 
 class Tracker {
 public:
@@ -126,7 +147,7 @@ public:
             deferred=false;
             travel=0.0;
             // A break earned before the danger was set to 0 is let go.
-            if (!(danger > 0.0f)) return Result::none;
+            if (!mayBreak(danger)) return Result::none;
             return Result::walk;
         }
         const double interval=weakened ? 32. : stride;
