@@ -1,4 +1,4 @@
-Frozen Lakes 1.0.3
+Frozen Lakes 1.0.4
 Building the lake data
 
 Run the commands below from the source root on Windows. The build reads Skyrim's master files and writes two directories under build/. Use empty output directories for a fresh build.

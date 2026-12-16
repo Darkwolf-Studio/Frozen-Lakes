@@ -1,6 +1,6 @@
-Frozen Lakes 1.0.4 source
+Frozen Lakes 1.0.5 source
 
-This source builds the 1.0.3 desktop plugin and the 1.0.4 VR patch. Use the VR patch with the 1.0.3 main file.
+This source builds the 1.0.4 desktop plugin and the 1.0.5 VR patch. Use the VR patch with the 1.0.4 main file.
 
 Build the Windows desktop or VR plugin and the matching lake data from this directory.
 
@@ -8,7 +8,7 @@ Build the Windows desktop or VR plugin and the matching lake data from this dire
 2. Follow runtime/README.txt to compile FrozenLakes.dll for your edition.
 3. Package the files with Python 3.11 or later.
 
-  python distribution/package_frozen_lakes.py build/release-data runtime/Data/SKSE/Plugins/FrozenLakes.dll . ../Frozen-Lakes-1.0.3.zip
+  python distribution/package_frozen_lakes.py build/release-data runtime/Data/SKSE/Plugins/FrozenLakes.dll . ../Frozen-Lakes-1.0.4.zip
 
 To include the separate VR download, add the following to that command.
 

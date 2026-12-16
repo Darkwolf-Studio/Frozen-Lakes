@@ -1,4 +1,4 @@
-Frozen Lakes 1.0.3 desktop and 1.0.4 VR patch
+Frozen Lakes 1.0.4 desktop and 1.0.5 VR patch
 Building the SKSE plugin
 
 Use Visual Studio 2022 with the x64 C++ tools and CMake 3.25 or later. Install CommonLibSSE-NG's vcpkg dependencies for x64-windows-static-md. The vcpkg prefix must contain the DirectXTK and spdlog CMake packages. Both plugins use the dynamic MSVC runtime (/MD).

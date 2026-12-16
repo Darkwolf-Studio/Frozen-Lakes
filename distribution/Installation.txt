@@ -1,10 +1,12 @@
-Frozen Lakes 1.0.3
+Frozen Lakes 1.0.4
 
 Updating from an earlier version
 
 Close Skyrim and install the new main file over the old version. Keep your
 SKSE/Plugins/FrozenLakes.ini settings. VR users must also update the VR patch
-and let it overwrite the main DLL. Use the 1.0.4 VR patch with main file 1.0.3.
+and let it overwrite the main DLL. Use the 1.0.5 VR patch with main file 1.0.4.
+Let the main file supply both FrozenLakes.tsv and FrozenLakeBasins.tsv.
+An older copy of either file can leave gaps in the ice near the shore.
 
 Shorelines and hot springs
 
@@ -13,16 +15,16 @@ Skyrim, keep both files in the Seasons folder enabled. They let the mineral
 pool beds and water surfaces keep their own materials in winter. Other mods
 that add their own ice can still cover water independently.
 
-Waterwheels and geese
+Waterwheels and waterfowl
 
 Waterwheels using Skyrim's farmhouse or Solitude models stop and lose their
 spray when lake ice reaches the paddles. They turn again once the full sweep
 is clear. This leaves the sawmill controls and the mill's sound loop alone.
 
-A swimming goose with a walking animation can regain its footing where solid
-ice has formed. This applies to nearby actors identified by goose or geese in
-their name, race, editor ID or skeleton path. It leaves open water and broken
-ice alone. Decorative models and scripted movement are outside this check.
+Nearby ducks, swans and geese can regain their footing on solid ice if their
+race supports walking. Frozen Lakes checks the race or skeleton before moving
+a swimming bird. It leaves open water, broken ice and quest actors alone.
+Decorative models and scripted movement are outside this check.
 
 Installation for Windows
 

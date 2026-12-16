@@ -3,6 +3,7 @@
 // the game thread; no reference, collision body, or save record is created here.
 #include "DistantIce.h"
 #include "DistantHandoff.h"
+#include "LakeDraws.h"
 #include "LakeWater.h"
 #include "LakeUV.h"
 #include "LakeAppearance.h"
@@ -93,14 +94,20 @@ void split(const Heights& visible, Patch p, std::map<Draw,float>& next) {
 }  // namespace
 
 namespace {
+bool submitted(const RE::BSLightingShaderProperty& prop) {
+    return prop.renderPassList.head || prop.debugRenderPassList.head || prop.depthPass ||
+           prop.shadowMapOrMaskPasses.head || prop.occlusionPasses.head ||
+           prop.volumetricShadowUtilityPasses.head ||
+           std::ranges::any_of(prop.arrayQueue,[](const auto& passes){return passes.head!=nullptr;});
+}
 void map_uv(RE::BSTriShape* shape,RE::NiPoint2 offset,RE::NiPoint2 scale,bool clampEdges,bool placed) {
     auto& data=shape->GetGeometryRuntimeData();
     auto* original=shape->lightingShaderProp_cast();
     if(!original || !original->material) return;
     // A placed shape may already own queued lighting and shadow passes.
     // Keep the registered property alive, and never edit a shared property.
-    if(placed && original->GetRefCount()!=1) {
-        static const bool logged=(spdlog::info("Shared placed ice property retained with its stock UVs"),true);
+    if(placed && (original->GetRefCount()!=1 || submitted(*original))) {
+        static const bool logged=(spdlog::info("Shared or submitted ice material retained with its existing UVs"),true);
         (void)logged;
         return;
     }
@@ -165,6 +172,8 @@ void map_surface(RE::NiAVObject* root,Lake::Patch patch,std::optional<Lake::Crac
 }
 
 void reset() {
+    // A worldspace change can detach the group before our next tick.
+    lake_draws::retain(group.get());
     if (group && group->parent) group->parent->DetachChild(group.get());
     layers.clear();
     work.clear();
@@ -184,7 +193,10 @@ Tile chunkOf(Patch p) { return {floor_multiple(p.first.x,span),floor_multiple(p.
 void commit(Layer& layer) {
     const auto before=layer.visible.size(), replacements=layer.staged.size();
     if(layer.commit([](const auto& shape){group->AttachChild(shape.get(),true);},
-                 [](const auto& shape){group->DetachChild(shape.get());}) &&
+                 [](const auto& shape){
+                     lake_draws::retain(shape.get());
+                     group->DetachChild(shape.get());
+                 }) &&
        before && replacements>6 && !reportedHandoff) {
         spdlog::info("Distant lake handoff completed with {} old draws retained while {} replacements were prepared",before,replacements);
         reportedHandoff=true;
@@ -240,7 +252,8 @@ void prepare(Layer& layer,const Command& command) {
 void update(RE::TESWorldSpace* world, const Lake::Heights& heights,const Lake::Heights& frozen,
             const Lake::DamageMap& damage, Lake::Tile player, double hour,
             const std::unordered_set<Lake::Tile,Lake::TileHash>& ready,
-            const std::unordered_map<Lake::Tile,std::uint32_t,Lake::TileHash>& placedWater) {
+            const std::unordered_map<Lake::Tile,std::uint32_t,Lake::TileHash>& placedWater,
+            const lake_season::BankCorners& banks) {
     if(frozen.empty()) { if(current) reset(); return; }
     auto* tes=RE::TES::GetSingleton();
     if (!world || !tes || !tes->objRoot) { reset(); return; }
@@ -252,7 +265,8 @@ void update(RE::TESWorldSpace* world, const Lake::Heights& heights,const Lake::H
         std::ranges::transform(folder,folder.begin(),[](unsigned char c){ return static_cast<char>(std::tolower(c)); });
         current=world;
         for (const auto& [t,z] : heights)
-            chunks[{Lake::floor_multiple(t.x,span),Lake::floor_multiple(t.y,span)}].push_back(t);
+            if(!banks.contains(t))
+                chunks[{Lake::floor_multiple(t.x,span),Lake::floor_multiple(t.y,span)}].push_back(t);
         group=RE::NiPointer<RE::NiNode>(RE::NiNode::Create());
         if (!group) return;
         group->name="Frozen Lakes distant ice";
@@ -260,6 +274,32 @@ void update(RE::TESWorldSpace* world, const Lake::Heights& heights,const Lake::H
     }
     std::map<Draw,float> next;
     std::map<std::pair<int,int>, RE::TESObjectCELL*> cells;
+    const auto waterAt=[&](Tile t,int distance)->std::optional<float> {
+        const float original=heights.at(t);
+        if(distance>Lake::radius+12) return original;
+        const RE::NiPoint3 pos{t.x*spacing,t.y*spacing,original};
+        const auto key=std::pair{int(std::floor(pos.x/4096.f)),int(std::floor(pos.y/4096.f))};
+        auto [it,inserted]=cells.try_emplace(key,nullptr);
+        if(inserted) it->second=tes->GetCell(pos);
+        auto* cell=it->second;
+        if(!cell || !cell->IsAttached()) return original;
+        auto live=liveWater(tes,cell,world,pos,t,placedWater);
+        if(!live || !visibleLakeTerrain(*live,[&](float dx,float dy,float& z) {
+            return tes->GetLandHeight(pos+RE::NiPoint3{dx,dy,0},z);
+        })) return {};
+        return live;
+    };
+    // Supplemental bank pieces are absent from the baked NIF. Keep them
+    // separate so they cannot replace or change the baked chunk footprint.
+    for(const auto& [tile,bank]:banks) {
+        const auto distance=distance_to({tile,1},player);
+        if(distance<interactiveRange || distance>farLimit || ready.contains(tile) || !frozen.contains(tile)) continue;
+        const auto water=waterAt(tile,distance);
+        if(!water) continue;
+        const auto* rim=lake_holes::select(world->GetFormID(),frozen,damage,tile,hour);
+        const auto* edge=rim?nullptr:lake_edges::front(world->GetFormID(),tile);
+        next.emplace(Draw{{tile,1},false,rim,edge},*water);
+    }
     for (const auto& [origin,tiles] : chunks) {
         const Patch chunk{origin,span};
         if (distance_to(chunk,player)>farLimit) continue;
@@ -268,23 +308,10 @@ void update(RE::TESWorldSpace* world, const Lake::Heights& heights,const Lake::H
         for (const auto t : tiles) {
             const int distance=distance_to({t,1},player);
             if (ready.contains(t) || distance<interactiveRange || !frozen.contains(t)) continue;
-            const float original=heights.at(t);
-            float water=original;
-            if (distance <= Lake::radius+12) {
-                const RE::NiPoint3 pos{t.x*spacing,t.y*spacing,original};
-                const auto key=std::pair{int(std::floor(pos.x/4096.f)),int(std::floor(pos.y/4096.f))};
-                auto [it,inserted]=cells.try_emplace(key,nullptr);
-                if (inserted) it->second=tes->GetCell(pos);
-                auto* cell=it->second;
-                if (cell && cell->IsAttached()) {
-                    auto live=liveWater(tes,cell,world,pos,t,placedWater);
-                    if (!live || !visibleLakeTerrain(*live,[&](float dx,float dy,float& z) {
-                        return tes->GetLandHeight(pos+RE::NiPoint3{dx,dy,0},z);
-                    })) continue;
-                    water=*live;
-                    adjusted |= std::abs(water-original)>.1f;
-                }
-            }
+            const auto level=waterAt(t,distance);
+            if(!level) continue;
+            const float water=*level;
+            adjusted |= std::abs(water-heights.at(t))>.1f;
             if(const auto* rim=lake_holes::select(world->GetFormID(),frozen,damage,t,hour)) {
                 next.emplace(Draw{{t,1},false,rim},water);
             } else if(const auto* edge=lake_edges::front(world->GetFormID(),t)) {

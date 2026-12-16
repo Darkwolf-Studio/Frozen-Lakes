@@ -149,6 +149,13 @@ int main() {
         if(!visibleLakeTerrain(600.f,bank) || !lakeTerrain(600.f,1,false,bank) ||
             lakeTerrain(600.f,2,false,bank)) return 101;
     }
+    // A LAND triangle can expose only a narrow sliver at a grid vertex.
+    auto sliver=[](float x,float y,float& z) {
+        z=610.f+std::abs(x-64.f)+std::abs(y-160.f);
+        return true;
+    };
+    if(!lakeTerrain(600.f,1,false,sliver) || !visibleLakeTerrain(600.f,sliver) ||
+       lakeTerrain(600.f,2,false,sliver)) return 103;
     auto dry=[](float,float,float& z) { z=612.f; return true; };
     auto missing=[](float,float,float&) { return false; };
     if(lakeTerrain(600.f,1,false,dry) || visibleLakeTerrain(600.f,dry) ||

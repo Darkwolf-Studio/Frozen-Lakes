@@ -4,6 +4,24 @@
 using namespace lake_season;
 #define CHECK(expr) do { if(!(expr)) { std::fprintf(stderr,"season check failed on line %d\n",__LINE__); return 1; } } while(false)
 int main() {
+    {
+        // Original cut at the dock north of Ilinalta. West + north freeze
+        // together but the southeast corner has no support.
+        const Lake::Tile notch{-58,-174};
+        std::vector<Cell> bank{{{-59,-174},4},{{-58,-173},9}};
+        buildCornerRanks(bank,[](auto){return false;});
+        auto corners=bankCorners(bank,[&](auto t){return t!=notch;});
+        CHECK(corners.size()==1 && corners.at(notch).footprint({0,41})==13);
+        CHECK(corners.at(notch).footprint({0,5})==1);
+        CHECK(corners.at(notch).footprint({41,256})==0);
+        CHECK(bankCorners(bank,[](auto){return true;}).empty());
+        // No growth along a straight bank or between opposite sides of a channel.
+        bank={{{-59,-174},4},{{-57,-174},4}};
+        CHECK(bankCorners(bank,[](auto){return false;}).empty());
+        bank={{{-39,-178},14},{{-38,-179},18},{{-37,-178},20},{{-38,-177},17}};
+        buildCornerRanks(bank,[](auto){return false;});
+        CHECK(bankCorners(bank,[](auto){return false;}).at({-38,-178}).footprint({0,41})==15);
+    }
     namespace readings=lake_providers::climate;
     constexpr int calendar[]{4,4,1,1,1,2,2,2,3,3,3,4};
     constexpr int external[]{0,4,1,2,3,0};

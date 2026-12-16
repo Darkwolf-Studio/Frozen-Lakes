@@ -13,5 +13,6 @@ namespace distant_ice {
     void update(RE::TESWorldSpace* world, const Lake::Heights& heights, const Lake::Heights& frozen,
                 const Lake::DamageMap& damage, Lake::Tile player, double hour,
                 const std::unordered_set<Lake::Tile, Lake::TileHash>& ready,
-                const std::unordered_map<Lake::Tile, std::uint32_t, Lake::TileHash>& placedWater);
+                const std::unordered_map<Lake::Tile, std::uint32_t, Lake::TileHash>& placedWater,
+                const lake_season::BankCorners& banks);
 }

@@ -12,8 +12,8 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
 DOCS = "Docs/Frozen Lakes"
-VERSION = "1.0.4"
-RUNTIME_VERSION = "1.0.3"
+VERSION = "1.0.5"
+RUNTIME_VERSION = "1.0.4"
 DEFAULTS = "runtime/Data/SKSE/Plugins/FrozenLakes.ini"
 SOURCE_ARCHIVE = f"Frozen-Lakes-{VERSION}-Source.zip"
 VR_ARCHIVE = f"Frozen-Lakes-{VERSION}-VR-Patch.zip"
@@ -232,7 +232,7 @@ def source_files(source):
         "maps": ("basins.py", "esm.py", "exterior.py", "generate.py", "outlets.py", "seasonal.py", "verify_map.py"),
         "runtime/src": (
             "AmmoImpact.h", "DistantHandoff.h", "DistantIce.cpp", "DistantIce.h", "LakeAlbedo.h",
-            "LakeAppearance.cpp", "LakeAppearance.h", "LakeBuild.h", "LakeClimateInput.h", "LakeEdges.h",
+            "LakeAppearance.cpp", "LakeAppearance.h", "LakeBuild.h", "LakeClimateInput.h", "LakeDraws.h", "LakeEdges.h",
             "LakeGear.cpp", "LakeGear.h", "LakeHoles.h", "LakeMills.cpp", "LakeMills.h", "LakeShore.h", "LakeStreaming.h", "LakeModel.h", "LakePressure.h", "LakeRuntime.h",
             "LakeSeason.h", "LakeSettings.cpp", "LakeSettings.h", "LakeShock.h", "LakeUV.h", "LakeWater.h",
             "MeleeMesh.h", "MeleeSweep.h", "Plugin.cpp", "SeasonalProviders.h", "StandaloneLakeLighting.h",

@@ -2,6 +2,7 @@
 #include "LakeModel.h"
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 
 using namespace lake_streaming;
 
@@ -13,6 +14,24 @@ static void check(bool result, const char* name) {
 }
 
 int main() {
+    {
+        using Shape = std::shared_ptr<int>;
+        DrawRetention<Shape> retired;
+        auto leaf=std::make_shared<int>(17);
+        const std::weak_ptr<int> queuedPass=leaf;
+        retired.hold(leaf,UINT32_MAX-1);
+        leaf.reset();
+        for(unsigned step=0;step<8;++step) retired.drain(UINT32_MAX-1);
+        check(!queuedPass.expired(),"same-frame ticks released a queued draw");
+        retired.drain(0);
+        check(!queuedPass.expired(),"draw freed before grace period wrapped");
+        auto next=std::make_shared<int>(21);
+        retired.hold(next,0);
+        retired.drain(1);
+        check(queuedPass.expired() && next.use_count()==2,"independent frame batches");
+        retired.clear();
+        check(next.use_count()==1,"preload must drop render pins");
+    }
     check(!fits(1,1.f),"full-size root for a half-size ice tile");
     check(!fits(4,1.f),"undersized coarse ice");
     for(int span : {1,2,4,8}) check(fits(span,.5f*span),"normal ice scale");

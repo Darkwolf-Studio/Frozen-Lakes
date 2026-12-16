@@ -151,8 +151,11 @@ namespace Lake
         if(span!=1) return false;
         constexpr float edge=spacing*.5f;
         const float top=water+freeboard;
-        for(int i=0;i<8;++i) {
-            const float v=-edge+i*(spacing/8.f);
+        // LAND grid vertices and triangle crossings can lie between the
+        // map's coarse 40-unit probes. Include the 32-unit lattice too.
+        constexpr float probes[]{-160,-120,-80,-40,0,40,80,120,
+            -128,-96,-64,-32,32,64,96,128};
+        for(const float v:probes) {
             if(below(v,-edge,top) || below(edge,v,top) ||
                below(-v,edge,top) || below(-edge,-v,top)) return true;
         }

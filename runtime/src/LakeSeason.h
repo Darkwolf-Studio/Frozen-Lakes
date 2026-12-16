@@ -84,6 +84,38 @@ inline unsigned frontKey(Lake::Tile t,unsigned footprint) {
     h^=h>>16; h*=0x7feb352du; h^=h>>15;
     return footprint | ((h&1u)<<4);
 }
+// A concave bank can leave a square of shallow water between two mapped
+// sides. Copy the actual ranks at the shared vertices. Never grow an edge
+// from another fill, across a channel, or past an authored outlet.
+struct BankCorner {
+    Cell cell{};
+    unsigned shared{};
+    unsigned footprint(Mask front) const { return shared & cell.footprint(front); }
+};
+using BankCorners=std::unordered_map<Lake::Tile,BankCorner,Lake::TileHash>;
+template<class Blocked>
+BankCorners bankCorners(const std::vector<Cell>& tiles,Blocked blocked) {
+    struct Neighbors { BankCorner fill; unsigned axes{}; };
+    std::unordered_map<Lake::Tile,Neighbors,Lake::TileHash> gaps;
+    for(const auto& source:tiles) {
+        for(unsigned i=0;i<4;++i) {
+            const auto a=corners[i], b=corners[(i+1)%4];
+            const Lake::Tile t{source.tile.x+a.x+b.x-1,source.tile.y+a.y+b.y-1};
+            if(blocked(t)) continue;
+            auto& g=gaps[t];
+            g.axes|=1u<<(i%2);
+            g.fill.cell.tile=t;
+            for(const unsigned k:{i,(i+1)%4}) {
+                const auto opposite=(2*i+3-k)%4;
+                g.fill.cell.cornerRanks[opposite]=source.cornerRanks[k];
+                g.fill.shared|=1u<<opposite;
+            }
+        }
+    }
+    BankCorners result;
+    for(const auto& [t,g]:gaps) if(g.axes==3) result.emplace(t,g.fill);
+    return result;
+}
 inline Mask mask(Front f) {
     return {static_cast<std::uint16_t>(std::lround(f.shore*256.)),
             static_cast<std::uint16_t>(std::lround(f.center*256.))};

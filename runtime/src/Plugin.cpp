@@ -8,6 +8,7 @@
 #include "LakeMills.h"
 #include "LakeShore.h"
 #include "LakeStreaming.h"
+#include "LakeDraws.h"
 #include "LakeBuild.h"
 #include "AmmoImpact.h"
 #include "MeleeSweep.h"
@@ -61,6 +62,8 @@ namespace
         Heights heights;
         Heights frozen;
         std::unordered_map<Tile,std::uint32_t,TileHash> basinAt;
+        lake_season::BankCorners banks;
+        std::unordered_set<Tile,TileHash> dryBanks;
         std::unordered_set<Tile,TileHash> lakeCells;
         DamageMap damage;
         Origins waterRefs;
@@ -68,7 +71,15 @@ namespace
     // Temporary references may share a form ID. Use the engine's
     // generation-bearing handle for a single placement, never for saves.
     using RefKey=RE::ObjectRefHandle::native_handle_type;
-    struct Active { RE::ObjectRefHandle handle; RefKey id; bool cracked; float surface; const lake_holes::Rim* rim{}; const lake_edges::Edge* edge{}; };
+    struct Active {
+        RE::ObjectRefHandle handle;
+        RefKey id;
+        bool cracked;
+        float surface;
+        const lake_holes::Rim* rim{};
+        const lake_edges::Edge* edge{};
+        lake_draws::Leaves leaves;
+    };
     struct Underfoot {
         RefKey support;
         std::uint8_t bin;
@@ -209,7 +220,26 @@ namespace
             spdlog::error("Invalid or missing FrozenLakeBasins.tsv; using fixed year-round surfaces.");
             basins.clear();
             for(auto& [id,w]:worlds) { w.basinAt.clear(); w.frozen=w.heights; }
-        } else spdlog::info("Loaded {} seasonal lake basins",basins.size());
+        } else {
+            spdlog::info("Loaded {} seasonal lake basins",basins.size());
+            // Ilinalta is the only surveyed lake with this shelf. Keep the
+            // saved basin size, thermal inertia and authored outlet unchanged.
+            const auto lake=basins.find(1);
+            if(frontTemplatesReady && lake!=basins.end() && lake->second.world==0x3C) {
+                const auto& cells=lake->second.tiles;
+                auto& w=worlds.at(0x3C);
+                w.banks=lake_season::bankCorners(cells,[&](Tile t) {
+                    if(w.heights.contains(t) || lake->second.bounds.distance(t)>0) return true;
+                    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x)
+                        if(lake_edges::outlet(0x3C,{t.x+x,t.y+y})) return true;
+                    return false;
+                });
+                const float z=w.heights.at(cells.front().tile);
+                for(const auto& [t,bank]:w.banks) w.heights.emplace(t,z);
+                spdlog::info("Ilinalta: {} mapped tiles, {} bank corners to check against loaded terrain",
+                             cells.size(),w.banks.size());
+            }
+        }
     }
 
     double hour() {
@@ -250,7 +280,8 @@ namespace
         const auto overlaps=[&](const auto& item){return b.bounds.overlaps(item.first);};
         return std::ranges::none_of(live,overlaps) && std::ranges::none_of(pending,overlaps);
     }
-    void publishSeasons(World& w,RE::FormID world,Tile player) {
+    void publishSeasons(World& w,RE::TESWorldSpace* space,Tile player) {
+        const auto world=space->GetFormID();
         std::scoped_lock guard(damageMutex);
         bool changed=false;
         auto& fronts=lake_edges::seasonal[world];
@@ -264,6 +295,13 @@ namespace
                 b.applied=false;
             }
             if(b.applied) continue;
+            if(number==1) {
+                w.dryBanks.clear();
+                for(const auto& [tile,bank]:w.banks) {
+                    w.frozen.erase(tile);
+                    fronts.erase(tile);
+                }
+            }
             std::size_t partial=0;
             for(const auto& cell:b.tiles) {
                 const auto tile=cell.tile;
@@ -280,6 +318,37 @@ namespace
             dirty=true;
             spdlog::info("Season visit basin {} ice ranks [{}, {}), thermal {:.3f}, engine hour {:.2f}, {} contour tiles",
                 number,b.visible->shore,b.visible->center,b.thermal.front.amount(),b.thermal.lastHour,partial);
+        }
+        // Probe only attached, same-level lake water. The shore can differ
+        // from the terrain that was used to generate the distributed map.
+        if(!w.banks.empty()) {
+            const auto display=basins.at(1).visible;
+            auto* game=RE::TES::GetSingleton();
+            for(const auto& [tile,bank]:w.banks) {
+                if(!display || w.frozen.contains(tile) || w.dryBanks.contains(tile) || swimmerPocket==tile ||
+                   distance_to({tile,1},player)>radius) continue;
+                const auto mask=bank.footprint(*display);
+                if(!mask) continue;
+                const RE::NiPoint3 pos{tile.x*spacing,tile.y*spacing,w.heights.at(tile)};
+                auto* cell=game->GetCell(pos);
+                const auto water=liveWater(game,cell,space,pos,tile,w.waterRefs);
+                if(!water) continue;
+                bool complete=true;
+                if(!lakeTerrain(*water,1,false,[&](float dx,float dy,float& z) {
+                    if(game->GetLandHeight(pos+RE::NiPoint3{dx,dy,0},z) && std::isfinite(z)) return true;
+                    complete=false;
+                    return false;
+                })) {
+                    if(complete) w.dryBanks.insert(tile);
+                    continue;
+                }
+                // Match the basin height for shared hole masks. Both renderers
+                // resolve the current water height when placing the surface.
+                w.frozen.emplace(tile,pos.z);
+                if(mask!=15) fronts.insert_or_assign(tile,lake_season::frontKey(tile,mask));
+                changed=true;
+                dirty=true;
+            }
         }
         if(changed) {
             frontSplits.clear();
@@ -332,6 +401,8 @@ namespace
         case Cleanup::disable:
             ++streamStats.disabled;
             old.phase=Phase::disabling;
+            // Includes pending models cancelled before promotion.
+            lake_draws::retain(root);
             ref->SetCollision(false);
             ref->Disable();
             break;
@@ -361,7 +432,14 @@ namespace
         if(inserted && advanceRetirement(it->second)) retiring.erase(it);
     }
     void destroy(const Active& a) {
-        retireOwner(a.handle.get());
+        auto ref=a.handle.get();
+        // A cell unload can clear Get3D and invalidate the handle between
+        // streaming ticks. The promoted leaves still own their properties.
+        if(!a.leaves.empty()) {
+            const auto now=lake_draws::frame();
+            for(const auto& leaf:a.leaves) lake_draws::outgoing.hold(leaf,now);
+        }
+        retireOwner(std::move(ref));
     }
     void drainRetired() {
         const auto now=Clock::now();
@@ -395,6 +473,7 @@ namespace
         } else {
             // Never carry a reference or an outstanding deletion into a save.
             retiring.clear();
+            lake_draws::outgoing.clear();
             streamStats={};
         }
         pending.clear(); retry.clear(); desired.clear();
@@ -412,6 +491,8 @@ namespace
         if(live.contains(p)) removePatch(p);
         ++streamStats.mounted;
         live[p]=a;
+        auto& leaves=live.at(p).leaves;
+        lake_draws::forEachLeaf(ref->Get3D(),[&](auto* shape){leaves.emplace_back(shape);});
         byRef[a.id]=p;
         if(a.rim) {
             // Do not leave the collision of an old coarse sheet across the
@@ -601,15 +682,20 @@ namespace
             return {true,a.surface};
         });
     }
-    bool goose(RE::Actor* actor) {
+    bool canSettleWaterfowl(RE::Actor* actor) {
+        using Flag=RE::RACE_DATA::Flag;
         auto* race=actor->GetRace();
         auto* base=actor->GetActorBase();
-        if(!race||!base||!race->data.flags.any(RE::RACE_DATA::Flag::kWalks))return false;
-        const auto match=[](const char* text){return text && lake_shore::gooseName(text);};
-        if(match(race->GetFormEditorID()) || match(base->GetFormEditorID()) ||
-           match(race->GetName()) || match(base->GetName()))return true;
-        for(const auto& model:race->skeletonModels) if(match(model.GetModel()))return true;
-        return false;
+        if(!race || !base || !race->data.flags.any(Flag::kWalks) ||
+           race->data.flags.any(Flag::kPlayable,Flag::kImmobile,Flag::kFaceGenHead) ||
+           base->IsUnique() || base->IsEssential() || base->IsProtected() ||
+           actor->IsEssential() || actor->IsProtected() || actor->IsSummoned() ||
+           actor->extraList.HasType(RE::ExtraDataType::kAliasInstanceArray) ||
+           actor->extraList.HasType(RE::ExtraDataType::kFromAlias) ||
+           !actor->IsAnimal() || actor->IsHumanoid())return false;
+        return lake_shore::waterfowl({race->GetFormEditorID(),race->GetName(),
+            race->skeletonModels[0].GetModel(),race->skeletonModels[1].GetModel()},
+            base->GetFormEditorID(),base->GetName());
     }
     void updateShore(RE::TESWorldSpace* world,Clock::time_point now) {
         if(now<shoreUpdate)return;
@@ -621,7 +707,7 @@ namespace
         std::vector<RE::ActorHandle> birds;
         processes->ForEachHighActor([&](RE::Actor* bird) {
             if(bird && bird->IsSwimming() && !bird->IsPlayerRef() && bird->GetWorldspace()==world &&
-               !recentlyLifted.contains(bird->GetFormID()) && goose(bird))birds.push_back(bird->GetHandle());
+               !recentlyLifted.contains(bird->GetFormID()))birds.push_back(bird->GetHandle());
             return ForEachResult::kContinue;
         });
         // No faction, AI, race or swim flag changes. The character controller
@@ -632,14 +718,15 @@ namespace
                !bird->GetParentCell() || !bird->GetParentCell()->IsAttached() ||
                !bird->GetCharController() || bird->IsDead() || bird->IsInCombat() ||
                bird->IsPlayerTeammate() || bird->IsFlying() || bird->IsInRagdollState() ||
-               bird->IsInKillMove() || bird->IsOnMount())continue;
+               bird->IsInKillMove() || bird->IsOnMount() || bird->GetWorldspace()!=world ||
+               !canSettleWaterfowl(bird.get()))continue;
             auto pos=bird->GetPosition();
-            const auto ice=lake_shore::gooseFooting(pos.x,pos.y,shoreSurface);
+            const auto ice=lake_shore::birdFooting(pos.x,pos.y,shoreSurface);
             if(auto z=lake_shore::footing(bird->IsSwimming(),true,pos.z,ice)) {
                 recentlyLifted[bird->GetFormID()]=now+std::chrono::seconds(10);
                 pos.z=*z;
                 bird->SetPosition(pos,true);
-                spdlog::info("Goose {:08X} moved from swim depth to ice at ({:.1f}, {:.1f}, {:.1f})",bird->GetFormID(),pos.x,pos.y,pos.z);
+                spdlog::info("Waterfowl {:08X} moved from swim depth to ice at ({:.1f}, {:.1f}, {:.1f})",bird->GetFormID(),pos.x,pos.y,pos.z);
             }
         }
     }
@@ -1534,6 +1621,7 @@ namespace
         });
     }
     void update() {
+        lake_draws::outgoing.drain(lake_draws::frame());
         auto* pc=RE::PlayerCharacter::GetSingleton();
         auto* ui=RE::UI::GetSingleton();
         if(ui && ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) {
@@ -1567,7 +1655,7 @@ namespace
         MeleeFrame::poll(pc);
         auto& w=it->second;
         const auto now=Clock::now();
-        if(dirty || t!=previous || now>=refresh) publishSeasons(w,id,t);
+        if(dirty || t!=previous || now>=refresh) publishSeasons(w,space,t);
         distant_ice::pump();
         // A wheel added after its cell attaches may miss the initial scan.
         // Rediscover wheels without repeating cleanup of temporary save refs.
@@ -1661,7 +1749,7 @@ namespace
             const Splits departing(visualHandoff.begin(),visualHandoff.end());
             for(const auto& [p,a]:live) if(!departing.contains(p))
                 for(int y=0;y<p.size;++y) for(int x=0;x<p.size;++x) ready.insert({p.first.x+x,p.first.y+y});
-            distant_ice::update(space,w.heights,w.frozen,snapshot,t,when,ready,w.waterRefs);
+            distant_ice::update(space,w.heights,w.frozen,snapshot,t,when,ready,w.waterRefs,w.banks);
             std::erase_if(recent,[&](auto const& entry){return now-entry.second.at>std::chrono::seconds(5);});
             std::erase_if(retry,[&](auto const& row){return row.second<=now;});
             previous=t; dirty=false;
@@ -1834,9 +1922,9 @@ namespace
 }
 namespace {
 #ifdef FROZEN_LAKES_VR_ONLY
-    constexpr REL::Version pluginVersion{1,0,4,0};
+    constexpr REL::Version pluginVersion{1,0,5,0};
 #else
-    constexpr REL::Version pluginVersion{1,0,3,0};
+    constexpr REL::Version pluginVersion{1,0,4,0};
 #endif
     bool accepts(const SKSE::QueryInterface* skse) {
 #ifdef FROZEN_LAKES_VR_ONLY
