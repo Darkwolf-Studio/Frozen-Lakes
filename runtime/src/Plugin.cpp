@@ -26,6 +26,7 @@
 #include "LakeRuntime.h"
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -79,6 +80,7 @@ namespace
         const lake_holes::Rim* rim{};
         const lake_edges::Edge* edge{};
         lake_draws::Leaves leaves;
+        lake_streaming::QuietPeriod missing;
     };
     struct Underfoot {
         RefKey support;
@@ -90,15 +92,21 @@ namespace
         Active ref;
         Clock::time_point started;
         std::optional<Underfoot> underfoot;
+        std::uint32_t requestedFrame;
     };
     struct Retiring {
         RE::NiPointer<RE::TESObjectREFR> owner;
         RE::FormID cell;
-        lake_streaming::Phase phase{lake_streaming::Phase::cancel};
+        lake_streaming::Retirement state;
+        // The cell owns attachment. Hold the outgoing root, not its parent,
+        // while Skyrim drains detach work and deferred hit effects.
+        RE::NiPointer<RE::NiAVObject> root;
+        bool replacement{};
     };
+    lake_streaming::Budget cleanup;
     std::unordered_map<const RE::TESObjectREFR*,Retiring> retiring;
     struct StreamStats {
-        unsigned queued{}, mounted{}, disabled{}, deleted{}, cancelled{}, failed{}, resized{};
+        unsigned queued{}, mounted{}, disabled{}, deleted{}, cancelled{}, failed{}, resized{}, recovered{};
         Clock::time_point nextReport{};
     };
     StreamStats streamStats;
@@ -120,6 +128,7 @@ namespace
     RE::FormID currentWorld{};
     std::vector<Patch> wanted, visualHandoff;
     std::size_t nextPatch{};
+    std::deque<Patch> waitingForCell;
     Splits splitPatches,frontSplits;
     Tile previous{};
     bool dirty=true, airborne=false, rescueOnEntry=true, loggedCollision=false;
@@ -136,8 +145,9 @@ namespace
     std::uint32_t lastLocalBasin=0;
     RE::FormID lastScannedCell=0;
     std::optional<Tile> swimmerPocket;
-    Clock::time_point shoreUpdate{},wheelScan{};
-    std::unordered_map<RE::FormID,Clock::time_point> recentlyLifted;
+    Clock::time_point shoreUpdate{},shoreScan{};
+    lake_shore::BirdHandles<RE::ActorHandle> shoreBirds;
+    std::unordered_map<RefKey,Clock::time_point> recentlyLifted;
 
     RE::FormID resolveMapID(RE::TESDataHandler* data,const std::string& key) {
         auto bar=key.find('|');
@@ -373,8 +383,9 @@ namespace
         return cell && cell->IsAttached() && cell->GetRuntimeData().loadedData;
     }
     bool queueIdle(RE::TESObjectCELL* cell) {
-        const auto* data=cell->GetRuntimeData().loadedData;
-        return data && data->refsFullyLoaded && data->criticalQueuedRefCount==0 && data->queuedRefCount==0;
+        const auto* data=cell ? cell->GetRuntimeData().loadedData : nullptr;
+        return data && lake_streaming::quietCell(data->refsFullyLoaded,data->criticalQueuedRefCount,
+                                                 data->queuedRefCount,data->queuedDistantRefCount);
     }
     Owner placed(const Active& a) {
         auto ref=a.handle.get();
@@ -383,32 +394,43 @@ namespace
         return ref;
     }
 
+    bool supported(const Owner& ref,Patch p,lake_shore::Use use=lake_shore::Use::footing) {
+        if(!ref)return false;
+        return lake_shore::acceptsLiveIce(use,queueIdle(ref->GetParentCell()),[&] {
+            auto* model=ref->Get3D();
+            return model && model->parent && model->GetCollisionObject() &&
+                   lake_streaming::fits(p.size,model->world.scale);
+        });
+    }
+
     // Disable and final deletion must not run back to back. Skyrim can
     // still have a queued job with the reference and its old ice root.
     // Keep a strong owner until the model is gone and the cell is quiet.
     bool advanceRetirement(Retiring& old) {
         using namespace lake_streaming;
+        const auto frame=lake_draws::frame();
+        if(old.state.phase==Phase::deleted) return old.state.releasable(frame);
         auto* ref=old.owner.get();
-        if(old.phase==Phase::deleted || !usableIce(ref)) return true;
+        if(!usableIce(ref)) return true;
         auto* cell=ref->GetParentCell();
         if(!attached(cell) || cell->GetFormID()!=old.cell) {
             inspected.erase(old.cell);
             return true;
         }
-        auto* root=ref->Get3D();
-        const bool mounted=root && root->parent && root->GetCollisionObject();
-        switch(next(old.phase,true,ref->IsDisabled(),root!=nullptr,mounted,queueIdle(cell))) {
+        const bool idle=queueIdle(cell);
+        auto* root=idle && old.state.requestedFrame!=frame ? ref->Get3D() : nullptr;
+        switch(old.state.advance(ref->IsDisabled(),root!=nullptr,idle,frame,cleanup,old.replacement)) {
         case Cleanup::disable:
             ++streamStats.disabled;
-            old.phase=Phase::disabling;
-            // Includes pending models cancelled before promotion.
+            old.root.reset(root);
             lake_draws::retain(root);
             ref->SetCollision(false);
             ref->Disable();
             break;
         case Cleanup::erase:
             ++streamStats.deleted;
-            old.phase=Phase::deleted;
+            // Hit-effect cleanup can still visit the root during deletion.
+            // The root and owner are released together after the draw grace.
             ref->SetDelete(true);
             break;
         case Cleanup::release: return true;
@@ -416,7 +438,7 @@ namespace
         }
         return false;
     }
-    void retireOwner(Owner owner) {
+    void retireOwner(Owner owner,bool replacement=false,std::optional<std::uint32_t> requestedFrame={}) {
         // Key the hold by the pinned owner itself so that a reused form
         // number cannot suppress another pending retirement.
         auto* key=owner.get();
@@ -426,12 +448,12 @@ namespace
             if(cell) inspected.erase(cell->GetFormID());
             return;
         }
-        auto [it,inserted]=retiring.try_emplace(key,Retiring{std::move(owner),cell->GetFormID()});
+        auto [it,inserted]=retiring.try_emplace(key,Retiring{std::move(owner),cell->GetFormID(),{requestedFrame},{},replacement});
         // A broken sheet must stop supporting the player as soon as its
         // replacement is ready. Final deletion runs on a later update.
         if(inserted && advanceRetirement(it->second)) retiring.erase(it);
     }
-    void destroy(const Active& a) {
+    void destroy(const Active& a,bool replacement=false,std::optional<std::uint32_t> requestedFrame={}) {
         auto ref=a.handle.get();
         // A cell unload can clear Get3D and invalidate the handle between
         // streaming ticks. The promoted leaves still own their properties.
@@ -439,14 +461,17 @@ namespace
             const auto now=lake_draws::frame();
             for(const auto& leaf:a.leaves) lake_draws::outgoing.hold(leaf,now);
         }
-        retireOwner(std::move(ref));
+        retireOwner(std::move(ref),replacement,requestedFrame);
+    }
+    void cancel(const Pending& candidate) {
+        destroy(candidate.ref,false,candidate.requestedFrame);
     }
     void drainRetired() {
         const auto now=Clock::now();
         if(now>=streamStats.nextReport && streamStats.queued) {
-            spdlog::info("Lake stream: {} requested, {} mounted, {} pending, {} cancelled, {} failed, {} disabled, {} deleted, {} retiring, {} scale retries, {} live, {} indexed",
+            spdlog::info("Lake stream: {} requested, {} mounted, {} pending, {} cancelled, {} failed, {} disabled, {} deleted, {} retiring, {} scale retries, {} live, {} indexed, {} waiting for cell, {} recovered",
                 streamStats.queued,streamStats.mounted,pending.size(),streamStats.cancelled,streamStats.failed,
-                streamStats.disabled,streamStats.deleted,retiring.size(),streamStats.resized,live.size(),byRef.size());
+                streamStats.disabled,streamStats.deleted,retiring.size(),streamStats.resized,live.size(),byRef.size(),waitingForCell.size(),streamStats.recovered);
             streamStats.nextReport=now+std::chrono::seconds(30);
         }
         for(auto it=retiring.begin();it!=retiring.end();) {
@@ -464,31 +489,33 @@ namespace
         pressure.reset();
         lake_gear::reset();
         lake_mills::reset();
-        shoreUpdate=wheelScan={};
+        shoreUpdate=shoreScan={};
+        shoreBirds.clear();
         recentlyLifted.clear();
         distant_ice::reset();
         if(retire) {
             for(auto& [p,a]:live) destroy(a);
-            for(auto& [p,a]:pending) destroy(a.ref);
+            for(auto& [p,a]:pending) cancel(a);
         } else {
             // Never carry a reference or an outstanding deletion into a save.
             retiring.clear();
             lake_draws::outgoing.clear();
             streamStats={};
+            cleanup={};
         }
-        pending.clear(); retry.clear(); desired.clear();
+        pending.clear(); retry.clear(); waitingForCell.clear(); desired.clear();
         live.clear(); byRef.clear(); inspected.clear(); wanted.clear(); visualHandoff.clear(); recent.clear(); flameHeat={}; splitPatches.clear(); frontSplits.clear();
         currentWorld=0; lastScannedCell=0; dirty=true; airborne=false; rescueOnEntry=true; loggedCollision=false;
     }
-    void removePatch(Patch p) {
+    void removePatch(Patch p,bool replacement=false) {
         auto a=live.find(p);
         if(a==live.end()) return;
         if(auto entry=byRef.find(a->second.id); entry!=byRef.end() && entry->second==p) byRef.erase(entry);
-        destroy(a->second);
+        destroy(a->second,replacement);
         live.erase(a);
     }
     void promote(Patch p,const Active& a,const Owner& ref) {
-        if(live.contains(p)) removePatch(p);
+        if(live.contains(p)) removePatch(p,true);
         ++streamStats.mounted;
         live[p]=a;
         auto& leaves=live.at(p).leaves;
@@ -499,7 +526,7 @@ namespace
             // opening after its replacement rim has actually loaded.
             std::vector<Patch> old;
             for(const auto& [other,ref]:live) if(other.size>1 && covers(other,p.first)) old.push_back(other);
-            for(auto patch:old) removePatch(patch);
+            for(auto patch:old) removePatch(patch,true);
         }
         {
             std::optional<CrackPoint> mark;
@@ -523,37 +550,54 @@ namespace
             auto p=it->first;
             auto& candidate=it->second;
             auto ref=placed(candidate.ref);
-            auto* model=ref ? ref->Get3D() : nullptr;
+            const bool idle=ref && candidate.requestedFrame!=lake_draws::frame() && queueIdle(ref->GetParentCell());
+            auto* model=idle ? ref->Get3D() : nullptr;
             const auto state=lake_streaming::pending(candidate.underfoot.has_value() || desired.contains(p),
                 ref!=nullptr,model && model->parent,model && model->GetCollisionObject(),
-                ref && queueIdle(ref->GetParentCell()),now-candidate.started>std::chrono::seconds(5));
+                idle,now-candidate.started>std::chrono::seconds(5));
             if(state==Load::wait) { ++it; continue; }
             if(state==Load::promote && !lake_streaming::fits(p.size,model->world.scale)) {
                 // Never resize a live Havok body in place. Keep the previous
                 // support, then retry through the ordinary placement path.
                 ++streamStats.resized;
-                destroy(candidate.ref);
+                cancel(candidate);
                 dirty=true;
             } else if(state==Load::promote && (!candidate.underfoot || commitPressure(p,*candidate.underfoot))) {
                 promote(p,candidate.ref,ref);
             } else {
                 if(state==Load::discard && ref && desired.contains(p)) ++streamStats.failed;
                 else ++streamStats.cancelled;
-                destroy(candidate.ref);
+                cancel(candidate);
                 if(!candidate.underfoot && desired.contains(p)) retry[p]=now+std::chrono::seconds(3);
             }
             it=pending.erase(it);
         }
     }
-    void checkPreviousRefs(RE::TESObjectCELL* cell,bool scanWheels=false) {
+    bool waterfowlCandidate(RE::Actor* actor) {
+        using Flag=RE::RACE_DATA::Flag;
+        if(actor->GetReferenceRuntimeData().preDestroyed || actor->IsDeleted() ||
+           actor->IsDisabled() || actor->IsPlayerRef())return false;
+        auto* race=actor->GetRace();
+        auto* base=actor->GetActorBase();
+        if(!race || !base || !race->data.flags.any(Flag::kWalks) ||
+           race->data.flags.any(Flag::kPlayable,Flag::kImmobile,Flag::kFaceGenHead) ||
+           base->IsUnique() || base->IsEssential() || base->IsProtected())return false;
+        return lake_shore::waterfowl({race->GetFormEditorID(),race->GetName(),
+            race->skeletonModels[0].GetModel(),race->skeletonModels[1].GetModel()},
+            base->GetFormEditorID(),base->GetName());
+    }
+    void checkPreviousRefs(RE::TESObjectCELL* cell,bool scanShore=false) {
+        if(!attached(cell) || !queueIdle(cell)) return;
         const bool first=inspected.insert(cell->GetFormID()).second;
-        if(!first && !scanWheels) return;
+        if(!first && !scanShore) return;
         std::vector<Owner> old;
         cell->ForEachReference([&](RE::TESObjectREFR* ref){
             if(ref && !ref->IsDeleted()) {
                 const auto* base=ref->GetBaseObject();
                 if(base && (base->Is(RE::FormType::MovableStatic) || base->Is(RE::FormType::Static)))
                     lake_mills::observe(ref);
+                else if(ref->GetFormType()==RE::FormType::ActorCharacter && ref->GetParentCell()==cell)
+                    shoreBirds.observe(ref->As<RE::Actor>(),waterfowlCandidate);
             }
             if(first && usableIce(ref) && !retiring.contains(ref)) {
                 const auto key=keyOf(ref);
@@ -565,17 +609,21 @@ namespace
         });
         for(const auto& ref:old) retireOwner(ref);
     }
-    bool spawn(Patch p, const World& w, RE::TESWorldSpace* space, bool scar,const lake_holes::Rim* rim,
+    enum class Placement { queued, busy, failed };
+    Placement spawn(Patch p, const World& w, RE::TESWorldSpace* space, bool scar,const lake_holes::Rim* rim,
                std::optional<Underfoot> pressureHit={}) {
         auto* game=RE::TES::GetSingleton();
         RE::NiPoint3 pos{center(p.first.x,p.size),center(p.first.y,p.size),w.heights.at(p.first)};
         auto* cell=game->GetCell(pos);
-        if(!attached(cell) || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=space) return false;
-        checkPreviousRefs(cell);
+        if(!attached(cell) || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=space) return Placement::failed;
+        // Avoid adding a second set of surfaces while Skyrim is still
+        // bringing in saved references for this cell.
+        if(!inspected.contains(cell->GetFormID())) checkPreviousRefs(cell);
+        if(!inspected.contains(cell->GetFormID()) || !queueIdle(cell)) return Placement::busy;
         auto water=liveWater(game,cell,space,pos,p.first,w.waterRefs);
         if(!water || !submergedTerrain(game,pos,*water,p.size)) {
             if(p.size>1 && splitPatches.insert(p).second) dirty=true;
-            return false;
+            return Placement::failed;
         }
         pos.z=origin_z(*water,p.size);
         auto* base=scar?crackedBase:tileBase;
@@ -583,30 +631,21 @@ namespace
         if(rim) {
             base=rim->base;
         } else if(edge) {
-            if(p.size!=1 || !edge->bases[scar]) return false;
+            if(p.size!=1 || !edge->bases[scar]) return Placement::failed;
             base=edge->bases[scar];
         }
         auto handle=RE::TESDataHandler::GetSingleton()->CreateReferenceAtLocation(base,pos,{},cell,space,nullptr,nullptr,{},false,true);
         auto ref=handle.get();
-        if(!ref) return false;
+        if(!ref) return Placement::failed;
         ++streamStats.queued;
         ref->SetTemporary();
         ref->SetScale(.5f*p.size);
         ref->SetCollision(true);
         Active a{handle,handle.native_handle(),scar,surface_z(*water),rim,edge};
-        // CreateReferenceAtLocation already schedules the engine's model
-        // load. Never race it with Load3D or publish a provisional root.
-        auto* model=ref->Get3D();
-        if(model && model->parent && model->GetCollisionObject() && lake_streaming::fits(p.size,model->world.scale) && placed(a)) {
-            if(pressureHit && !commitPressure(p,*pressureHit)) {
-                destroy(a);
-                return false;
-            }
-            promote(p,a,ref);
-        } else {
-            pending.emplace(p,Pending{a,Clock::now(),pressureHit});
-        }
-        return true;
+        // Even a synchronously visible model can be in the attach queue.
+        // Use the same promotion path for initial loads and replacements.
+        pending.emplace(p,Pending{a,Clock::now(),pressureHit,lake_draws::frame()});
+        return Placement::queued;
     }
 
     void impact(Hit h,float amount,const char* cause,bool heat=false,std::optional<std::uint8_t> chosenBin={}) {
@@ -667,6 +706,7 @@ namespace
         return (!bank || bank->covers(h.tile,h.point.x,h.point.y)) &&
                (!patch->second.rim || !patch->second.rim->inside(h.tile,h.point.x,h.point.y));
     }
+    template<lake_shore::Use use>
     std::optional<float> shoreSurface(float x,float y) {
         return lake_shore::surfaceAt(x,y,[&](Tile t,Patch p)->lake_shore::SampleResult {
             const auto it=live.find(p);
@@ -675,60 +715,47 @@ namespace
             // A smaller broken sheet takes precedence over any larger patch
             // being phased out. Never fill a hole from the outgoing patch.
             if(!solidContact({a.id,{x,y,a.surface},p,t}))return {true,{}};
-            auto ref=placed(a);
-            if(!ref)return {true,{}};
-            auto* model=ref->Get3D();
-            if(!model || !model->GetCollisionObject())return {true,{}};
+            if(!supported(placed(a),p,use))return {true,{}};
             return {true,a.surface};
         });
     }
     bool canSettleWaterfowl(RE::Actor* actor) {
-        using Flag=RE::RACE_DATA::Flag;
-        auto* race=actor->GetRace();
-        auto* base=actor->GetActorBase();
-        if(!race || !base || !race->data.flags.any(Flag::kWalks) ||
-           race->data.flags.any(Flag::kPlayable,Flag::kImmobile,Flag::kFaceGenHead) ||
-           base->IsUnique() || base->IsEssential() || base->IsProtected() ||
-           actor->IsEssential() || actor->IsProtected() || actor->IsSummoned() ||
-           actor->extraList.HasType(RE::ExtraDataType::kAliasInstanceArray) ||
-           actor->extraList.HasType(RE::ExtraDataType::kFromAlias) ||
-           !actor->IsAnimal() || actor->IsHumanoid())return false;
-        return lake_shore::waterfowl({race->GetFormEditorID(),race->GetName(),
-            race->skeletonModels[0].GetModel(),race->skeletonModels[1].GetModel()},
-            base->GetFormEditorID(),base->GetName());
+        return actor->Get3D() && actor->GetProcessLevel()==RE::PROCESS_TYPE::kHigh &&
+               actor->GetHighProcess() && actor->GetCharController() &&
+               !actor->IsEssential() && !actor->IsProtected() && !actor->IsSummoned() &&
+               !actor->extraList.HasType(RE::ExtraDataType::kAliasInstanceArray) &&
+               !actor->extraList.HasType(RE::ExtraDataType::kFromAlias) &&
+               actor->IsAnimal() && !actor->IsHumanoid() && !actor->IsDead() &&
+               !actor->IsInCombat() && !actor->IsPlayerTeammate() && !actor->IsFlying() &&
+               !actor->IsInRagdollState() && !actor->IsInKillMove() && !actor->IsOnMount();
     }
     void updateShore(RE::TESWorldSpace* world,Clock::time_point now) {
         if(now<shoreUpdate)return;
         shoreUpdate=now+std::chrono::milliseconds(500);
-        lake_mills::update(world,shoreSurface);
+        lake_mills::update(world,shoreSurface<lake_shore::Use::wheel>);
         std::erase_if(recentlyLifted,[&](const auto& item){return now>=item.second;});
-        auto* processes=RE::ProcessLists::GetSingleton();
-        if(!processes || live.empty())return;
-        std::vector<RE::ActorHandle> birds;
-        processes->ForEachHighActor([&](RE::Actor* bird) {
-            if(bird && bird->IsSwimming() && !bird->IsPlayerRef() && bird->GetWorldspace()==world &&
-               !recentlyLifted.contains(bird->GetFormID()))birds.push_back(bird->GetHandle());
-            return ForEachResult::kContinue;
-        });
-        // No faction, AI, race or swim flag changes. The character controller
-        // leaves the water normally once its feet are supported by solid ice.
-        for(const auto& handle:birds) {
-            auto bird=handle.get();
-            if(!bird || bird->IsDisabled() || bird->IsDeleted() || !bird->Get3D() ||
-               !bird->GetParentCell() || !bird->GetParentCell()->IsAttached() ||
-               !bird->GetCharController() || bird->IsDead() || bird->IsInCombat() ||
-               bird->IsPlayerTeammate() || bird->IsFlying() || bird->IsInRagdollState() ||
-               bird->IsInKillMove() || bird->IsOnMount() || bird->GetWorldspace()!=world ||
-               !canSettleWaterfowl(bird.get()))continue;
+        const auto& cells=worlds.at(currentWorld).lakeCells;
+        shoreBirds.visit([&](RE::Actor* bird) {
+            if(!waterfowlCandidate(bird))return false;
+            auto* cell=bird->GetParentCell();
+            if(!attached(cell) || cell->IsInteriorCell() || cell->GetRuntimeData().worldSpace!=world)return false;
+            const auto* coords=cell->GetCoordinates();
+            return coords && cells.contains({coords->cellX,coords->cellY});
+        },[&](RE::Actor* bird,RefKey key) {
+            // Keep birds that are still loading or moving along the shore.
+            // Leave AI and controller state alone until solid ice is present.
+            auto* cell=bird->GetParentCell();
+            if(live.empty() || recentlyLifted.contains(key) || !cell || !queueIdle(cell))return;
             auto pos=bird->GetPosition();
-            const auto ice=lake_shore::birdFooting(pos.x,pos.y,shoreSurface);
+            const auto ice=lake_shore::birdFooting(pos.x,pos.y,shoreSurface<lake_shore::Use::footing>);
+            if(!ice || !canSettleWaterfowl(bird))return;
             if(auto z=lake_shore::footing(bird->IsSwimming(),true,pos.z,ice)) {
-                recentlyLifted[bird->GetFormID()]=now+std::chrono::seconds(10);
+                recentlyLifted[key]=now+std::chrono::seconds(10);
                 pos.z=*z;
                 bird->SetPosition(pos,true);
                 spdlog::info("Waterfowl {:08X} moved from swim depth to ice at ({:.1f}, {:.1f}, {:.1f})",bird->GetFormID(),pos.x,pos.y,pos.z);
             }
-        }
+        });
     }
     void meleeHit(Hit h,bool power,const char* source=nullptr,bool melts=false) {
         if(!solidContact(h)) return;
@@ -796,11 +823,7 @@ namespace
     }
     bool readySupport(Patch p) {
         const auto it=live.find(p);
-        if(it==live.end()) return false;
-        auto ref=placed(it->second);
-        auto* model=ref ? ref->Get3D() : nullptr;
-        return model && model->parent && model->GetCollisionObject() &&
-               lake_streaming::fits(p.size,model->world.scale);
+        return it!=live.end() && supported(placed(it->second),p);
     }
     bool canOpen(Tile tile) {
         const auto& w=worlds.at(currentWorld);
@@ -891,7 +914,7 @@ namespace
             }
         }
         const auto* rim=lake_holes::get(bank?bank->variant:-1,0,site.bin,0);
-        if(!rim || !spawn(fine,w,pc->GetWorldspace(),false,rim,Underfoot{h.id,site.bin,event,weight}))
+        if(!rim || spawn(fine,w,pc->GetWorldspace(),false,rim,Underfoot{h.id,site.bin,event,weight})!=Placement::queued)
             pressure.deferBreak();
     }
     enum class Element { none,fire,shock };
@@ -1657,11 +1680,11 @@ namespace
         const auto now=Clock::now();
         if(dirty || t!=previous || now>=refresh) publishSeasons(w,space,t);
         distant_ice::pump();
-        // A wheel added after its cell attaches may miss the initial scan.
-        // Rediscover wheels without repeating cleanup of temporary save refs.
-        const bool scanWheels=now>=wheelScan;
-        if(lastScannedCell!=pc->GetParentCell()->GetFormID() || now>=refresh || scanWheels) {
-            if(scanWheels)wheelScan=now+std::chrono::seconds(6);
+        // Wheels and birds may arrive after their cell attaches. Rediscover
+        // them without repeating cleanup of temporary save references.
+        const bool scanShore=now>=shoreScan;
+        if(lastScannedCell!=pc->GetParentCell()->GetFormID() || now>=refresh || scanShore) {
+            if(scanShore)shoreScan=now+std::chrono::seconds(6);
             // A save may restore old temporary sheets even on a summer visit
             // where no new mesh will be spawned. Inspect only mapped lake cells.
             std::unordered_set<RE::FormID> attached;
@@ -1670,7 +1693,7 @@ namespace
                 const auto* coords=cell->GetCoordinates();
                 if(coords && w.lakeCells.contains({coords->cellX,coords->cellY})) {
                     attached.insert(cell->GetFormID());
-                    checkPreviousRefs(cell,scanWheels);
+                    checkPreviousRefs(cell,scanShore);
                 }
             });
             std::erase_if(inspected,[&](RE::FormID cell){return !attached.contains(cell);});
@@ -1718,7 +1741,7 @@ namespace
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
-            wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits);
+            wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());
             std::erase_if(pending,[&](const auto& item) {
@@ -1732,32 +1755,52 @@ namespace
                        byRef.contains(item.second.underfoot->support)) return false;
                 } else if(desired.contains(p) && rim==a.rim && scar==a.cracked && edge==a.edge) return false;
                 ++streamStats.cancelled;
-                destroy(a);
+                cancel(item.second);
                 return true;
             });
             std::vector<Patch> remove;
             visualHandoff.clear();
-            // Drop stale successors before evaluating the outgoing sheets.
-            // Otherwise a stale fine tile can satisfy its own handoff.
-            for(const auto& [p,a]:live) if(!readySupport(p)) remove.push_back(p);
+            // A temporary loss of the parent or collision during streaming
+            // must not spawn a duplicate. Keep the placement, but never use
+            // it to release a neighbor until its support has returned.
+            const auto frame=lake_draws::frame();
+            Splits unavailable;
+            for(auto& [p,a]:live) {
+                auto ref=placed(a);
+                if(!ref) { remove.push_back(p); continue; }
+                if(supported(ref,p)) {
+                    if(a.missing.watching) ++streamStats.recovered;
+                    a.missing={};
+                    continue;
+                }
+                unavailable.insert(p);
+                if(a.missing.reached(queueIdle(ref->GetParentCell()),frame)) remove.push_back(p);
+            }
             if(!remove.empty()) restart=true;
             for(auto p:remove) removePatch(p);
             for(const auto& [p,a]:live)
-                if(!desired.contains(p) && mayRetire(p,wanted,snapshot,when,[](Patch n){return live.contains(n);}))
+                if(!desired.contains(p) && mayRetire(p,wanted,snapshot,when,[&](Patch n){return live.contains(n) && !unavailable.contains(n);}))
                     visualHandoff.push_back(p);
             std::unordered_set<Tile,TileHash> ready;
             const Splits departing(visualHandoff.begin(),visualHandoff.end());
-            for(const auto& [p,a]:live) if(!departing.contains(p))
+            for(const auto& [p,a]:live) if(!departing.contains(p) && !unavailable.contains(p))
                 for(int y=0;y<p.size;++y) for(int x=0;x<p.size;++x) ready.insert({p.first.x+x,p.first.y+y});
             distant_ice::update(space,w.heights,w.frozen,snapshot,t,when,ready,w.waterRefs,w.banks);
             std::erase_if(recent,[&](auto const& entry){return now-entry.second.at>std::chrono::seconds(5);});
             std::erase_if(retry,[&](auto const& row){return row.second<=now;});
             previous=t; dirty=false;
-            if(restart) nextPatch=0; else nextPatch=std::min(nextPatch,wanted.size());
+            if(restart) {
+                nextPatch=0;
+                waitingForCell.clear();
+            } else nextPatch=std::min(nextPatch,wanted.size());
             refresh=now+std::chrono::seconds(2);
         }
         std::erase_if(visualHandoff,[&](Patch p){
             if(!distant_ice::settled(p)) return false;
+            const auto active=live.find(p);
+            if(active==live.end()) return true;
+            if(auto ref=placed(active->second); ref && (!queueIdle(ref->GetParentCell()) ||
+                !cleanup.canDisable(lake_draws::frame()))) return false;
             // The visual handoff can span updates while the player travels.
             // Verify backing collision once more at the point of removal.
             {
@@ -1770,8 +1813,17 @@ namespace
         checkPending();
         unsigned created=0, attempted=0;
         double when = hour();
-        while(nextPatch<wanted.size() && created<10 && attempted<60 && pending.size()<48 && retiring.size()<384) {
-            auto p=wanted[nextPatch++];
+        // Retry blocked cells on the next update, independently of failed
+        // placements. Leave room for work in cells that are already loaded.
+        auto revisit=std::min<std::size_t>(waitingForCell.size(),20);
+        while((revisit || nextPatch<wanted.size()) && created<10 && attempted<60 && pending.size()<48 && retiring.size()<384) {
+            Patch p;
+            if(revisit) {
+                --revisit;
+                p=waitingForCell.front();
+                waitingForCell.pop_front();
+                if(!desired.contains(p)) continue;
+            } else p=wanted[nextPatch++];
             if(pending.contains(p) || retry.contains(p)) continue;
             bool scar=false;
             const lake_holes::Rim* rim=nullptr;
@@ -1784,8 +1836,11 @@ namespace
             const auto* edge=p.size==1?lake_edges::find(id,p.first):nullptr;
             if(active!=live.end() && active->second.cracked==scar && active->second.rim==rim && active->second.edge==edge) continue;
             ++attempted;
-            if(spawn(p,w,space,scar,rim)) ++created;
-            else retry[p]=now+std::chrono::seconds(3);
+            switch(spawn(p,w,space,scar,rim)) {
+            case Placement::queued: ++created; break;
+            case Placement::busy: waitingForCell.push_back(p); break;
+            case Placement::failed: retry[p]=now+std::chrono::seconds(3); break;
+            }
         }
         updatePressure(pc,pos,now);
         updateShore(space,now);
@@ -1922,9 +1977,9 @@ namespace
 }
 namespace {
 #ifdef FROZEN_LAKES_VR_ONLY
-    constexpr REL::Version pluginVersion{1,0,5,0};
+    constexpr REL::Version pluginVersion{1,0,6,0};
 #else
-    constexpr REL::Version pluginVersion{1,0,4,0};
+    constexpr REL::Version pluginVersion{1,0,5,0};
 #endif
     bool accepts(const SKSE::QueryInterface* skse) {
 #ifdef FROZEN_LAKES_VR_ONLY

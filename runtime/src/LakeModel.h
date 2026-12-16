@@ -291,7 +291,8 @@ namespace Lake
         return std::max(dx,dy);
     }
     inline std::vector<Patch> cover(const Heights& heights, const DamageMap& states, Tile player, double hour,
-                                    const Origins& origins={},const Splits& splits={},const Splits& frontSplits={}) {
+                                    const Origins& origins={},const Splits& splits={},const Splits& frontSplits={},
+                                    const Splits& previousPlan={}) {
         std::vector<Patch> out;
         if(heights.empty()) return out;
         auto origin=[&](Tile t) { auto i=origins.find(t); return i==origins.end()?0u:i->second; };
@@ -299,8 +300,12 @@ namespace Lake
             int distance = distance_to(p,player);
             if (distance > radius) return;
             auto first = heights.find(p.first);
+            // On a reversal, keep an existing sheet for two extra tiles before
+            // splitting it. Never extend into the fine interaction area, past
+            // a bank, or across an opening. The outer reach stays unchanged.
+            const int splitAt=5+p.size-(previousPlan.contains(p) ? 2 : 0);
             bool solid = first != heights.end() && (p.size == 1 ||
-                (distance > 5+p.size && !splits.contains(p) && !frontSplits.contains(p)));
+                (distance > splitAt && !splits.contains(p) && !frontSplits.contains(p)));
             for (int y=0;solid && y<p.size;++y) for (int x=0;solid && x<p.size;++x) {
                 Tile t{p.first.x+x,p.first.y+y};
                 const auto i=heights.find(t);

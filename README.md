@@ -6,7 +6,9 @@ Frozen Lakes adds seasonal, walkable ice to 20 lakes and ponds across Skyrim, Da
 
 ## Build from source
 
-The [source-1.0.5](https://github.com/Darkwolf-Studio/Frozen-Lakes/tree/source-1.0.5) tag matches the Nexus source download for **desktop 1.0.4** and **VR patch 1.0.5**. Skyrim VR uses the main file's data with the VR DLL.
+The [source-1.0.6](https://github.com/Darkwolf-Studio/Frozen-Lakes/tree/source-1.0.6) tag matches the Nexus source download for **desktop 1.0.5** and **VR patch 1.0.6**. Skyrim VR uses the main file's data with the VR DLL.
+
+For desktop 1.0.4 and VR patch 1.0.5, use [source-1.0.5](https://github.com/Darkwolf-Studio/Frozen-Lakes/tree/source-1.0.5).
 
 For desktop 1.0.3 and VR patch 1.0.4, use [source-1.0.4](https://github.com/Darkwolf-Studio/Frozen-Lakes/tree/source-1.0.4).
 
