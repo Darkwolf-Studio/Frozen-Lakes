@@ -199,14 +199,14 @@ int main() {
        healed.contains({3,6})) return 62;
     // A refrozen hole: a square opening a third of the tile wide, off centre,
     // becomes a disc of the same area round its centroid in world units.
-    const std::vector<PlanarPoint> square{{0.f,0.f},{1.f/3,0.f},{1.f/3,1.f/3},{0.f,1.f/3}};
-    const auto disc=refrozenDisc(square,{2,-1},30.);
+    const std::vector<PlanarPoint> third{{0.f,0.f},{1.f/3,0.f},{1.f/3,1.f/3},{0.f,1.f/3}};
+    const auto disc=refrozenDisc(third,{2,-1},30.);
     if(!disc || disc->at!=30. || std::abs(disc->x-(2+1.f/6)*spacing)>.01f || std::abs(disc->y-(-1+1.f/6)*spacing)>.01f ||
        std::abs(disc->radius-std::sqrt(1.f/9/3.14159265f)*spacing)>.01f) return 63;
-    std::vector<PlanarPoint> reversed(square.rbegin(),square.rend());
+    std::vector<PlanarPoint> reversed(third.rbegin(),third.rend());
     const auto flipped=refrozenDisc(reversed,{2,-1},30.);
     if(!flipped || std::abs(flipped->radius-disc->radius)>.01f || std::abs(flipped->x-disc->x)>.01f) return 64;
-    if(refrozenDisc({{0,0},{1,0}},{0,0},1.) || refrozenDisc(square,{0,0},NAN) ||
+    if(refrozenDisc({{0,0},{1,0}},{0,0},1.) || refrozenDisc(third,{0,0},NAN) ||
        refrozenDisc({{0,0},{1,0},{2,0}},{0,0},1.)) return 65;
     RefrozenMap young{{{0,0},{10.,0,0,1}},{{1,0},{40.,0,0,1}},{{2,0},{70.,0,0,1}}};
     pruneRefrozen(young,59.);

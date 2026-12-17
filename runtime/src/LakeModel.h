@@ -61,6 +61,11 @@ namespace Lake
         if(row.reserved[0]==0xc3) d.crack=CrackPoint{row.reserved[1],row.reserved[2]};
         return d;
     }
+    inline std::uint8_t contactBin(Tile tile,float x,float y) {
+        auto bin=[](float pos,int idx) {return std::clamp(int(std::floor((pos/spacing-idx+.5f)*3.f)),0,2);};
+        return static_cast<std::uint8_t>(bin(x,tile.x)+3*bin(y,tile.y));
+    }
+    struct PlanarPoint {float x,y;};
     // A hole that has frozen over again: the game hour it closed and the
     // opening it closed over, as a disc in world units (the aperture's
     // centroid and the radius of a circle of the same area). A renderer can
@@ -87,11 +92,6 @@ namespace Lake
     inline void pruneRefrozen(RefrozenMap& refrozen,double hour) {
         std::erase_if(refrozen,[&](const auto& row){ return !(hour-row.second.at<refrozenHours) || row.second.at>hour; });
     }
-    inline std::uint8_t contactBin(Tile tile,float x,float y) {
-        auto bin=[](float pos,int idx) {return std::clamp(int(std::floor((pos/spacing-idx+.5f)*3.f)),0,2);};
-        return static_cast<std::uint8_t>(bin(x,tile.x)+3*bin(y,tile.y));
-    }
-    struct PlanarPoint {float x,y;};
     inline bool insideContour(const std::vector<PlanarPoint>& polygon,float x,float y) {
         if(polygon.size()<3) return false;
         bool inside=false;
