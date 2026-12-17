@@ -416,6 +416,15 @@ namespace {
             if(array && !meshIn) arrayAdd(array,mesh);
             meshIn=inCell(cell,mesh);
             copyIn=inCell(cell,copy);
+            // Both are left in the cell and the copy cannot be taken out. A
+            // put-back then gives the form ID and the info map to the copy, which
+            // carries the bed as it should be, so no path is found over a hole.
+            if(meshIn && copyIn && record) {
+                takeFormID(mesh,0);
+                takeFormID(copy,id);
+                copy->SetFile(mesh->GetFile(-1));
+                info->navMesh=copy;
+            }
             // A cell that could not take its original back has lost it, while
             // the info map still names it: it is held here so it is not freed
             // under the info map.
@@ -443,8 +452,10 @@ namespace {
                 return again();
             }
             if(meshIn) {
+                // Another try would only add another copy to the cell.
                 stuck.insert(id);
-                errorOnce(id,"its cell kept both it and the copy, and the copy could not be taken out; it is left until the cells load again");
+                errorOnce(id,record ? "its cell kept both the raised navmesh and the put-back copy; the copy now carries its form ID, and both stay until the cells load again"
+                                    : "its cell kept both it and the copy, and the copy could not be taken out; it is left until the cells load again");
                 return true;
             }
             stuck.insert(id);
@@ -550,38 +561,15 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     // While the engine's obstacle batch is out no swap can go in; the work
     // waits, uncounted, for the next update.
     if(batchOutNow()) return;
-    if(iceSettled) lastGeneration=iceGeneration;
-    planning=lastGeneration;
-    // A new place or new ice starts a new round; otherwise an unfinished one
-    // goes on where it stopped.
-    if(moved || iceSettled || !round.open) {
-        round=Round{true,moved || iceSettled};
-        ++rounds;
-        for(const auto id:farSide) planned.erase(id);
-    }
     watchAt=started+watchEvery;
-    Tally tally;
-    bool unfinished=false;
-    // At least one navmesh not yet visited this round is brought in line in
-    // every update, however long the listing took, so the round always ends.
-    unsigned handled=0;
-    const auto step=[&](RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Ice* on) {
-        if(unfinished || round.visited.contains(id)) return;
-        if(handled && std::chrono::steady_clock::now()-started>=budget) { unfinished=true; return; }
-        ++handled;
-        round.visited.insert(id);
-        visitedIn.insert_or_assign(id,rounds);
-        round.again|=!reconcile(cell,mesh,id,on,tally);
-    };
-    std::unordered_set<RE::FormID> seen;
     // A swap adds to and removes from the cell's array, so the navmeshes are
     // listed first, each held from the moment it is read, and reconciled from
     // the list.
     // The form IDs are read here too: a swap of the engine's can take one away
     // from its navmesh at any time after the lock is let go.
     struct Entry { RE::TESObjectCELL* cell; Count mesh; RE::FormID id; bool inside; };
-    std::vector<Entry> list;
-    {
+    const auto listAll=[&] {
+        std::vector<Entry> list;
         // Each array is read under the obstacle lock (a form ID is given only
         // after the replace, under it), the cell's spin lock (its pointer) and
         // the navmesh array lock (its entries).
@@ -598,24 +586,64 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
             for(const auto& entry:array->navMeshes)
                 if(auto* mesh=entry.get()) list.push_back({cell,Count{mesh},mesh->GetFormID(),inside});
         });
-    }
-    loaded.clear();
-    borders.clear();
-    for(const auto& e:list) if(e.id) loaded.insert_or_assign(e.id,e.mesh);
+        return list;
+    };
     // A navmesh the engine swapped since the last listing, and not for us: its
-    // neighbours are planned again, as a link of theirs may meet other edges now.
-    for(const auto& e:list) {
-        if(!e.id) continue;
-        const auto* now=static_cast<const RE::NavMesh*>(e.mesh.get());
-        const auto last=seenObject.find(e.id);
-        const auto ours=planned.find(e.id);
-        if(last!=seenObject.end() && last->second!=now && (ours==planned.end() || ours->second.mesh!=now)) {
-            std::unordered_set<RE::FormID> neighbours;
-            linksOf(e.id,now,&neighbours);
-            for(const auto other:neighbours) planned.erase(other);
+    // neighbours are planned again, as a link of theirs may meet other edges
+    // now, and visited again if this round already did. True when any was.
+    const auto noteSwaps=[&](const std::vector<Entry>& list) {
+        loaded.clear();
+        borders.clear();
+        for(const auto& e:list) if(e.id) loaded.insert_or_assign(e.id,e.mesh);
+        bool any=false;
+        for(const auto& e:list) {
+            if(!e.id) continue;
+            const auto* now=static_cast<const RE::NavMesh*>(e.mesh.get());
+            const auto last=seenObject.find(e.id);
+            const auto ours=planned.find(e.id);
+            if(last!=seenObject.end() && last->second!=now && (ours==planned.end() || ours->second.mesh!=now)) {
+                std::unordered_set<RE::FormID> neighbours;
+                linksOf(e.id,now,&neighbours);
+                for(const auto other:neighbours) { planned.erase(other); round.visited.erase(other); any=true; }
+            }
+            seenObject.insert_or_assign(e.id,now);
         }
-        seenObject.insert_or_assign(e.id,now);
+        return any;
+    };
+    // The watch alone opens no round: it only looks for engine swaps, and one
+    // found makes the next update a retry that is due, as new news.
+    if(!due && !moved && !iceSettled) {
+        const bool swapped=noteSwaps(listAll());
+        loaded.clear();
+        borders.clear();
+        if(swapped) { retry=true; retries=0; retryAt=started; }
+        return;
     }
+    if(iceSettled) lastGeneration=iceGeneration;
+    planning=lastGeneration;
+    // A new place or new ice starts a new round; otherwise an unfinished one
+    // goes on where it stopped.
+    if(moved || iceSettled || !round.open) {
+        round=Round{true,moved || iceSettled};
+        ++rounds;
+        for(const auto id:farSide) planned.erase(id);
+    }
+    Tally tally;
+    bool unfinished=false;
+    // At least one navmesh not yet visited this round is brought in line in
+    // every update, however long the listing took, so the round always ends.
+    unsigned handled=0;
+    const auto step=[&](RE::TESObjectCELL* cell,RE::NavMesh* mesh,RE::FormID id,const Ice* on) {
+        if(unfinished || round.visited.contains(id)) return;
+        if(handled && std::chrono::steady_clock::now()-started>=budget) { unfinished=true; return; }
+        ++handled;
+        round.visited.insert(id);
+        visitedIn.insert_or_assign(id,rounds);
+        round.again|=!reconcile(cell,mesh,id,on,tally);
+    };
+    std::unordered_set<RE::FormID> seen;
+    auto list=listAll();
+    noteSwaps(list);
     // First every navmesh that carries a raise or leaves the ring (taking a
     // raise off open water never waits behind new raises), then the rest;
     // within each, the ones visited longest ago first.
