@@ -136,16 +136,27 @@ namespace {
         mix(mesh->triangles.size());
         mix(mesh->vertices.size());
         mix(mesh->extraEdgeInfo.size());
-        // Everything a plan and a link read: where each corner is, each
-        // triangle's corners, neighbours and flags, and each portal's far side.
-        for(const auto& t:mesh->triangles) {
+        // What a plan and a link read. Every triangle's flags, corners and
+        // neighbours and every corner's height: all a raise, a flood, a
+        // put-back or a cut changes. Where corners lie and the traversal
+        // flags from every fourth, and every portal's far side; that keeps
+        // the 2 s watch over every loaded navmesh well under the update's
+        // budget.
+        constexpr std::uint32_t every=4;
+        for(std::uint32_t i=0;i<mesh->triangles.size();++i) {
+            const auto& t=mesh->triangles[i];
             mix(t.triangleFlags.underlying());
-            mix(t.traversalFlags.underlying());
             for(const auto c:t.vertices) mix(c);
             for(const auto n:t.triangles) mix(n);
+            if(i%every==0) mix(t.traversalFlags.underlying());
         }
-        for(const auto& v:mesh->vertices)
-            for(const float f:{v.location.x,v.location.y,v.location.z}) mix(std::bit_cast<std::uint32_t>(f));
+        for(std::uint32_t i=0;i<mesh->vertices.size();++i) {
+            const auto& v=mesh->vertices[i].location;
+            mix(std::bit_cast<std::uint32_t>(v.z));
+            if(i%every) continue;
+            mix(std::bit_cast<std::uint32_t>(v.x));
+            mix(std::bit_cast<std::uint32_t>(v.y));
+        }
         for(const auto& e:mesh->extraEdgeInfo) {
             mix(static_cast<std::uint64_t>(e.type.underlying()));
             mix(e.portal.otherMeshID);
@@ -379,15 +390,19 @@ namespace {
             if(record) errorOnce(id,"lost from its cell in a swap while it carried a raise; it stays so until the cells load again");
             return true;
         }
-        if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==seenAs(mesh)) return true;
+        const Seen as=seenAs(mesh);
+        if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==as) return true;
         const std::uint64_t generation=surface ? planning : std::uint64_t{};
         const bool inside=surface!=nullptr;
-        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==seenAs(mesh) &&
+        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==as &&
            last->second.generation==generation && last->second.inside==inside) return true;
         // Whatever stops the change below, a navmesh that carries a raise of
         // ours is tried again until it is in line with the ice.
         const auto again=[&]{ planned.erase(id); if(record) tally.restoreFailed=true; return false; };
-        const auto done=[&](const RE::NavMesh* live){ planned.insert_or_assign(id,Planned{seenAs(live),generation,inside}); return true; };
+        const auto done=[&](const RE::NavMesh* live){
+            planned.insert_or_assign(id,Planned{seenAs(live),generation,inside});
+            return true;
+        };
         Original o;
         if(!original(mesh,record,o)) { warnOnce(id,"a triangle of it names a corner it does not have"); return record ? again() : done(mesh); }
         // A raised navmesh whose Water triangles are all cut away for now is
@@ -484,7 +499,7 @@ namespace {
             // tried again while this object stays loaded; a navmesh carrying a raise
             // of ours keeps being tried, as it must never stay over open water.
             if(surface && !record) {
-                refused.insert_or_assign(id,seenAs(mesh));
+                refused.insert_or_assign(id,as);
                 warnOnce(id,"the game does not swap it here (its file is not a master and its cell holds no temporary data)");
                 return true;
             }
