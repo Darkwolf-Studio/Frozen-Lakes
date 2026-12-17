@@ -227,8 +227,11 @@ int main() {
     // A sheet over many young holes names the most a renderer reads.
     RefrozenMap many;
     for(int i=0;i<6;++i) many[{i,0}]=Refrozen{10.+i,float(i)*spacing,0.f,40.f};
-    const auto capped=youngIce(many,{{0,0},8},30.);
-    if(capped.size()!=maxNewIce || capped[0].at!=15. || capped[3].at!=12.) return 70;
+    const auto six=youngIce(many,{{0,0},8},30.);
+    if(six.size()!=6 || six[0].at!=15. || six[5].at!=10.) return 70;
+    for(int i=0;i<20;++i) many[{i%8,i/8}]=Refrozen{10.+i,float(i%8)*spacing,float(i/8)*spacing,40.f};
+    const auto capped=youngIce(many,{{0,0},8},40.);
+    if(capped.size()!=maxNewIce || capped[0].at!=29.) return 72;
     // A refrozen hole broken open again loses its record; a closed one keeps it.
     DamageMap states;
     states[{1,0}].until=40.;

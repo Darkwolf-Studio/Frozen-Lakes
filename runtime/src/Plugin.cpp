@@ -535,7 +535,8 @@ namespace
     // A piece the young ice of a refrozen hole reaches carries it for a
     // renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's root,
     // four floats a hole, {game hour it closed, centre x, centre y, radius},
-    // up to maxNewIce holes: its own tiles' first, then the ones that closed
+    // up to maxNewIce holes (a renderer draws the first few still young): its
+    // own tiles' first, then the ones that closed
     // last. A coarse sheet carries them too.
     void markNewIce(Patch p,const Active& a,RE::NiAVObject* root) {
         static const RE::BSFixedString name{"FrozenLakesNewIce"};

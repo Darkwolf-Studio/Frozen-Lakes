@@ -103,8 +103,12 @@ namespace Lake
         const float dx=std::max({lowX-r.x,0.f,r.x-highX}), dy=std::max({lowY-r.y,0.f,r.y-highY});
         return dx*dx+dy*dy<=newIceReach(r)*newIceReach(r);
     }
-    // The most holes one piece names for a renderer.
-    constexpr std::size_t maxNewIce=4;
+    // The most holes one piece names for a renderer. A piece is marked when it
+    // is placed and when a hole near it closes or opens again, not when a hole
+    // ages out, so it names more than a renderer draws: the renderer takes the
+    // first ones still young, and one that has aged out leaves its place to
+    // the next.
+    constexpr std::size_t maxNewIce=16;
     // The young ice a patch carries: the holes that closed under two days ago
     // and whose young ice reaches it, up to maxNewIce. The holes of its own
     // tiles come first, so a hole closing next door never takes a piece's own
