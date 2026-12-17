@@ -90,6 +90,18 @@ namespace Lake
         return (insideContour(polygon,point.x,point.y)?1.f:-1.f)*std::sqrt(nearest)*spacing;
     }
 
+    // No point of the tile, which apertures centre on, has more clearance than
+    // this: the best of a grid over it, plus half a grid cell's diagonal, as
+    // the clearance changes by no more than the distance moved.
+    inline float clearanceBound(const std::vector<PlanarPoint>& aperture,int steps=32) {
+        if(aperture.size()<3 || steps<1) return -std::numeric_limits<float>::infinity();
+        float best=-std::numeric_limits<float>::infinity();
+        for(int i=0;i<=steps;++i)
+            for(int j=0;j<=steps;++j)
+                best=std::max(best,contourClearance(aperture,{-.5f+float(i)/steps,-.5f+float(j)/steps}));
+        return best+spacing*std::sqrt(.5f)/steps;
+    }
+
     // The stock Flames projectile can touch several places on its way out.
     // A melt requires repeated contacts within the same spot, even across a tile seam.
     template<class Contact> struct FlameFootprint {

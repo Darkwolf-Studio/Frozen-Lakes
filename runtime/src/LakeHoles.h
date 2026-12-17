@@ -58,18 +58,14 @@ inline MeltSite siteAt(const lake_edges::Edge* bank,int style,Lake::Tile t,float
     return best;
 }
 // The widest clearance any hole offers an actor's sole, in world units, over
-// every rim and a grid of points across its tile: an actor wider than this
-// can never fall through. Worked out once the rims are read.
+// every rim: an actor wider than this can never fall through. Worked out once
+// the rims are read.
 inline float widestClearance() {
     static float widest=-std::numeric_limits<float>::infinity();
     static std::size_t counted=0;
     if(counted==shapes.size()) return widest;
     widest=-std::numeric_limits<float>::infinity();
-    constexpr int steps=20;
-    for(const auto& [key,rim]:shapes)
-        for(int i=0;i<=steps;++i)
-            for(int j=0;j<=steps;++j)
-                widest=std::max(widest,Lake::contourClearance(rim.aperture,{static_cast<float>(i)/steps,static_cast<float>(j)/steps}));
+    for(const auto& [key,rim]:shapes) widest=std::max(widest,Lake::clearanceBound(rim.aperture));
     counted=shapes.size();
     return widest;
 }
