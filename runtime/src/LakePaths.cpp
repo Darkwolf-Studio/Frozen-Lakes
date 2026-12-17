@@ -175,6 +175,14 @@ namespace {
     constexpr auto budget=std::chrono::milliseconds(2);
     std::uint64_t seenGeneration{~0ull};
     std::chrono::steady_clock::time_point generationMoved{},firstPending{};
+    // Closed from a load or a new game until the next playable world.
+    bool closed{};
+    // The object each loaded navmesh was at the last listing: one the engine
+    // swapped since (an obstacle, a door) may no longer meet its neighbours'
+    // links, and while anything is raised the listing is looked at this often.
+    std::unordered_map<RE::FormID,const RE::NavMesh*> seenObject;
+    constexpr auto watchEvery=std::chrono::seconds(2);
+    std::chrono::steady_clock::time_point watchAt{};
 
     // The loaded navmeshes, held for one sync: where the far side of a link
     // is read. A swap puts the copy in its original's place.
@@ -256,8 +264,9 @@ namespace {
             else known->second.cell=cell;
         } else if(changed) raised.emplace(id,Raised{cell,Base{o.triangles,o.corners}});
     }
-    // Calls `each` with the triangle, the edge and whether the game has a link
-    // there, for every edge no other triangle of the navmesh shares.
+    // Calls `each` with the triangle, the edge, whether the game has a link
+    // there and the navmesh that link leads to, for every edge no other
+    // triangle of the navmesh shares.
     void forEachBorder(const RE::NavMesh* mesh,const auto& each) {
         for(std::uint32_t i=0;i<mesh->triangles.size();++i) {
             const auto& t=mesh->triangles[i];
@@ -270,25 +279,28 @@ namespace {
                 if(a>=mesh->vertices.size() || b>=mesh->vertices.size()) continue;
                 const auto& u=mesh->vertices[a].location;
                 const auto& v=mesh->vertices[b].location;
-                each(static_cast<std::uint16_t>(i),e,linked,std::array<Corner,2>{Corner{u.x,u.y,u.z},Corner{v.x,v.y,v.z}});
+                const RE::FormID to=linked ? mesh->extraEdgeInfo[t.triangles[e]].portal.otherMeshID : 0;
+                each(static_cast<std::uint16_t>(i),e,linked,to,std::array<Corner,2>{Corner{u.x,u.y,u.z},Corner{v.x,v.y,v.z}});
             }
         }
     }
     void addBorders(RE::FormID id,const RE::NavMesh* mesh) {
-        forEachBorder(mesh,[&](auto,auto,bool,const std::array<Corner,2>& edge){ borders.push_back({id,edge}); });
+        forEachBorder(mesh,[&](auto,auto,bool,RE::FormID,const std::array<Corner,2>& edge){ borders.push_back({id,edge}); });
     }
     // The border of a navmesh with the edges of others beside it, as they stand
     // now; `neighbours` gets the navmeshes they are of.
     std::vector<Link> linksOf(RE::FormID id,const RE::NavMesh* mesh,std::unordered_set<RE::FormID>* neighbours=nullptr) {
         if(borders.empty()) for(const auto& [other,held]:loaded) addBorders(other,static_cast<const RE::NavMesh*>(held.get()));
         std::vector<Link> out;
-        forEachBorder(mesh,[&](std::uint16_t triangle,std::uint8_t e,bool linked,const std::array<Corner,2>& edge) {
+        forEachBorder(mesh,[&](std::uint16_t triangle,std::uint8_t e,bool linked,RE::FormID to,const std::array<Corner,2>& edge) {
             Link link{triangle,e,linked,{}};
             const auto [lowX,highX]=std::minmax(edge[0].x,edge[1].x);
             const auto [lowY,highY]=std::minmax(edge[0].y,edge[1].y);
             for(const auto& behind:borders) {
                 const auto& [c,d]=behind.edge;
-                if(behind.mesh==id || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
+                // A link meets only the navmesh it leads to: a bridge's border
+                // above it at the same place is no side of it.
+                if(behind.mesh==id || (linked && behind.mesh!=to) || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
                    std::max(c.y,d.y)<lowY-besideReach || std::min(c.y,d.y)>highY+besideReach) continue;
                 if(!stepBetween(edge[0],edge[1],c,d)) continue;
                 link.others.push_back(behind.edge);
@@ -337,7 +349,7 @@ namespace {
         // still brought in line: undoing the cut brings them back.
         if(!o.water && !record) return done(mesh);
         const auto none=[](float,float){ return std::optional<float>{}; };
-        Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface,ice->opening) : plan(o.triangles,o.corners,none);
+        Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface,ice->opening,ice->outlines ? ice->outlines : noOutlines) : plan(o.triangles,o.corners,none);
         farSide.erase(id);
         if(p.valid && surface) {
             const auto links=linksOf(id,mesh);
@@ -387,7 +399,7 @@ namespace {
         // outside the cell would be freed under it.
         const bool replaced=current && replaceInCell(cell,mesh,copy);
         bool meshIn=replaced && inCell(cell,mesh);
-        const bool copyIn=replaced && inCell(cell,copy);
+        bool copyIn=replaced && inCell(cell,copy);
         const bool placed=copyIn && !meshIn;
         if(placed) {
             takeFormID(mesh,0);
@@ -403,6 +415,7 @@ namespace {
             if(array && copyIn) arrayRemove(array,copy);
             if(array && !meshIn) arrayAdd(array,mesh);
             meshIn=inCell(cell,mesh);
+            copyIn=inCell(cell,copy);
             // A cell that could not take its original back has lost it, while
             // the info map still names it: it is held here so it is not freed
             // under the info map.
@@ -425,9 +438,14 @@ namespace {
             return again();
         }
         if(!placed) {
-            if(meshIn) {
+            if(meshIn && !copyIn) {
                 errorOnce(id,"its cell did not take the copy alone; the swap was taken back and is tried again");
                 return again();
+            }
+            if(meshIn) {
+                stuck.insert(id);
+                errorOnce(id,"its cell kept both it and the copy, and the copy could not be taken out; it is left until the cells load again");
+                return true;
             }
             stuck.insert(id);
             errorOnce(id,"its cell lost it in a swap and could not take it back; it is left until the cells load again");
@@ -510,6 +528,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
 #ifndef FROZEN_LAKES_VR_ONLY
     if(!world) return;
     const std::scoped_lock guard{state};
+    if(closed) return;
     auto* pc=RE::PlayerCharacter::GetSingleton();
     auto* here=pc ? pc->GetParentCell() : nullptr;
     const auto* at=here && !here->IsInteriorCell() ? here->GetCoordinates() : nullptr;
@@ -526,7 +545,8 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     const bool moved=world->GetFormID()!=lastWorld || at->cellX!=lastX || at->cellY!=lastY || reach!=lastReach;
     const bool iceSettled=iceGeneration!=lastGeneration && (started-generationMoved>=settle || started-firstPending>=longest);
     const bool due=retry && started>=retryAt;
-    if(!due && !moved && !iceSettled) return;
+    const bool watch=!raised.empty() && started>=watchAt;
+    if(!due && !moved && !iceSettled && !watch) return;
     // While the engine's obstacle batch is out no swap can go in; the work
     // waits, uncounted, for the next update.
     if(batchOutNow()) return;
@@ -539,6 +559,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         ++rounds;
         for(const auto id:farSide) planned.erase(id);
     }
+    watchAt=started+watchEvery;
     Tally tally;
     bool unfinished=false;
     // At least one navmesh not yet visited this round is brought in line in
@@ -581,6 +602,20 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     loaded.clear();
     borders.clear();
     for(const auto& e:list) if(e.id) loaded.insert_or_assign(e.id,e.mesh);
+    // A navmesh the engine swapped since the last listing, and not for us: its
+    // neighbours are planned again, as a link of theirs may meet other edges now.
+    for(const auto& e:list) {
+        if(!e.id) continue;
+        const auto* now=static_cast<const RE::NavMesh*>(e.mesh.get());
+        const auto last=seenObject.find(e.id);
+        const auto ours=planned.find(e.id);
+        if(last!=seenObject.end() && last->second!=now && (ours==planned.end() || ours->second.mesh!=now)) {
+            std::unordered_set<RE::FormID> neighbours;
+            linksOf(e.id,now,&neighbours);
+            for(const auto other:neighbours) planned.erase(other);
+        }
+        seenObject.insert_or_assign(e.id,now);
+    }
     // First every navmesh that carries a raise or leaves the ring (taking a
     // raise off open water never waits behind new raises), then the rest;
     // within each, the ones visited longest ago first.
@@ -629,6 +664,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         std::erase_if(visitedIn,gone);
         std::erase_if(refused,gone);
         std::erase_if(farSide,[&](const auto id){ return !seen.contains(id); });
+        std::erase_if(seenObject,[&](const auto& item){ return !seen.contains(item.first); });
         round.open=false;
     }
     if(tally.raisedMeshes || tally.restoredMeshes) {
@@ -639,9 +675,11 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
 #endif
 }
 
-void restoreAll([[maybe_unused]] const char* why) {
+void restoreAll([[maybe_unused]] const char* why,[[maybe_unused]] bool close) {
 #ifndef FROZEN_LAKES_VR_ONLY
     const std::scoped_lock guard{state};
+    if(close) closed=true;
+    seenObject.clear();
     warned.clear();
     refused.clear();
     stuck.clear();
@@ -671,6 +709,13 @@ void restoreAll([[maybe_unused]] const char* why) {
     retryAt=started;
     const auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
     spdlog::info("Paths: {} navmeshes put back for {}, {} to try again, in {} us",tally.restoredMeshes,why,left,us);
+#endif
+}
+
+void reopen() {
+#ifndef FROZEN_LAKES_VR_ONLY
+    const std::scoped_lock guard{state};
+    closed=false;
 #endif
 }
 

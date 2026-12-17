@@ -174,6 +174,16 @@ int main() {
     const Base cutWhenRaised{back,backCorners};
     check(!restore(up,upCorners,cutWhenRaised) && close(upCorners[15].z,400) && (up[11].flags & W),
           "a piece is known by where it lies, not by its number");
+    // Both cuts undone, then the bridge alone cut again: its new corner takes
+    // number 15 at the very place the ice cut's corner 15 had in that base.
+    up=whole;
+    upCorners=wholeCorners;
+    up[10].flags|=deletedFlag;
+    upCorners.push_back({433,33,1000});
+    up.push_back({{12,14,15},0});
+    up.push_back({{14,13,15},0});
+    check(!restore(up,upCorners,cutWhenRaised) && close(upCorners[15].z,1000) && !(up[11].flags & W) && !(up[12].flags & W),
+          "a bridge cut reusing an old cut's corner number and place keeps its height and stays dry");
 
     // A 100-unit edge wholly inside an opening, between two triangles whose
     // own points all bear.
@@ -196,6 +206,21 @@ int main() {
     const auto innerHole=[](float x,float y){ return x>10 && x<95 && y>15 && y<55; };
     p=plan(triangles,corners,ice,innerHole);
     check(!p.lifted[2] && p.lifted[3] && p.lifted[4],"a hole inside a shore triangle off all its edges keeps it off the paths");
+    // A hole of radius 8 inside a shore triangle, between the points asked:
+    // its outline still keeps the triangle off the paths.
+    std::vector<Corner> smallHole;
+    for(int k=0;k<8;++k) smallHole.push_back({25.f+8.f*std::cos(k*.785398f),40.f+8.f*std::sin(k*.785398f),0.f});
+    const auto smallAt=[&](float x,float y){ return std::hypot(x-25.f,y-40.f)<8.f; };
+    const auto smallOutline=[&](float minX,float minY,float maxX,float maxY) {
+        return maxX<17.f || minX>33.f || maxY<32.f || minY>48.f ? std::vector<std::vector<Corner>>{} : std::vector<std::vector<Corner>>{smallHole};
+    };
+    p=plan(triangles,corners,ice,smallAt);
+    check(p.lifted[2],"the points asked of a shore triangle all miss a hole of radius 8 between them");
+    p=plan(triangles,corners,ice,smallAt,smallOutline);
+    check(!p.lifted[2] && p.lifted[4],"its outline keeps the triangle off the paths");
+    check(overlaps({0,0,0},{100,0,0},{0,100,0},{{-10,-10,0},{200,-10,0},{200,200,0},{-10,200,0}}),"a triangle wholly inside an outline overlaps it");
+    check(overlaps({0,0,0},{100,0,0},{0,100,0},{{-10,40,0},{200,40,0},{200,45,0},{-10,45,0}}),"an outline crossing a triangle overlaps it");
+    check(!overlaps({0,0,0},{100,0,0},{0,100,0},{{60,60,0},{90,60,0},{90,90,0},{60,90,0}}),"an outline beside a triangle does not");
     // Open water along the shore wider than the gap the ice may leave there.
     const auto thaw=[](float x,float){ return x>=90 && x<1000 ? std::optional<float>{612.f} : std::optional<float>{}; };
     p=plan(triangles,corners,thaw);
@@ -264,6 +289,19 @@ int main() {
     for(std::size_t i:{4u,5u,10u,11u}) check(!p.flooded[i],"a rock on the bed under unbroken ice stays walkable");
     p=plan(twoRock,pit,holed);
     check(p.valid && p.flooded[10],"a deep dry triangle over a hole is still kept off the paths");
+    // A deep dry rock on the 612 sheet sharing a corner with a Water triangle
+    // raised to the 700 sheet across a seam at x 500.
+    const std::vector<Corner> across{{100,0,300},{100,100,300},{520,50,300},{900,0,400},{900,100,400}};
+    const std::vector<Triangle> rockBySeam{{{0,1,2},0},{{2,3,4},W}};
+    const auto twoSheets=[](float x,float) -> std::optional<float> {
+        if(x>=0 && x<500) return 612.f;
+        if(x>=500 && x<1000) return 700.f;
+        return {};
+    };
+    p=plan(rockBySeam,across,twoSheets);
+    check(p.valid && p.lifted[1] && p.height[2]==700,"the Water triangle on the higher sheet rises to it");
+    check(p.height[0]==300 && p.height[1]==300,"a rock on the lower sheet does not carry the higher sheet's top on");
+    check(p.flooded[0],"and is kept off the paths, as it would stand 88 units over its own ice");
 
     std::vector<Triangle> gone=triangles;
     gone[4].flags=W|deletedFlag;

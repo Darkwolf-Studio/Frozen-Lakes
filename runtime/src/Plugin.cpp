@@ -720,11 +720,15 @@ namespace
         return lake_shore::surfaceAt(x,y,[&](Tile t,Patch p)->lake_shore::SampleResult {
             const auto it=live.find(p);
             if(it==live.end())return {};
-            const auto& a=it->second;
+            auto& a=it->second;
             // A smaller broken sheet takes precedence over any larger patch
             // being phased out. Never fill a hole from the outgoing patch.
             if(!solidContact({a.id,{x,y,a.surface},p,t}))return {true,{}};
-            if(!supported(placed(a),p,use))return {true,{}};
+            const bool bears=supported(placed(a),p,use);
+            // A change of collision the paths see first is a change of the ice
+            // too, so the paths are planned again once it is back.
+            if constexpr(use==lake_shore::Use::path) if(bears==a.withoutCollision) { a.withoutCollision=!bears; ++iceGeneration; }
+            if(!bears)return {true,{}};
             return {true,a.surface};
         });
     }
@@ -1866,6 +1870,19 @@ namespace
             const Tile at{axis(x),axis(y)};
             const auto sheet=live.find({at,1});
             return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);
+        },[](float minX,float minY,float maxX,float maxY) {
+            // A broken triangle can span the world; no navmesh triangle of a
+            // lake spans more than a few tiles.
+            constexpr int most=64;
+            std::vector<std::vector<lake_paths::Corner>> out;
+            const int x0=axis(minX), y0=axis(minY), x1=std::min(axis(maxX),x0+most), y1=std::min(axis(maxY),y0+most);
+            for(int ty=y0;ty<=y1;++ty) for(int tx=x0;tx<=x1;++tx) {
+                const auto sheet=live.find({Tile{tx,ty},1});
+                if(sheet==live.end() || !sheet->second.rim) continue;
+                auto& outline=out.emplace_back();
+                for(const auto& at:sheet->second.rim->aperture) outline.push_back({(tx+at.x)*spacing,(ty+at.y)*spacing,0.f});
+            }
+            return out;
         }},iceGeneration);
     }
     void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
@@ -1993,9 +2010,9 @@ namespace
             }
             break;
         }
-        case MI::kPreLoadGame: lake_paths::restoreAll("a load"); running=false; ++generation; clearLive(false); break;
-        case MI::kNewGame: lake_paths::restoreAll("a new game"); ++generation; clearLive(false); revert(nullptr); running=true; break;
-        case MI::kPostLoadGame: running=m->data!=nullptr; dirty=true; break;
+        case MI::kPreLoadGame: lake_paths::restoreAll("a load",true); running=false; ++generation; clearLive(false); break;
+        case MI::kNewGame: lake_paths::restoreAll("a new game",true); ++generation; clearLive(false); revert(nullptr); lake_paths::reopen(); running=true; break;
+        case MI::kPostLoadGame: lake_paths::reopen(); running=m->data!=nullptr; dirty=true; break;
         }
     }
 }

@@ -97,11 +97,44 @@ std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Sur
     return middle;
 }
 
+// Whether an opening's outline (a polygon, z unused) and a triangle share any
+// point in plan: a corner of either inside the other, or two edges crossing.
+inline bool overlaps(const Corner& a,const Corner& b,const Corner& c,const std::vector<Corner>& outline) {
+    if(outline.size()<3) return false;
+    const auto cross=[](const Corner& o,const Corner& p,const Corner& q){ return (p.x-o.x)*(q.y-o.y)-(p.y-o.y)*(q.x-o.x); };
+    if(std::abs(cross(a,b,c))>0.f)
+        for(const auto& p:outline) {
+            const float d1=cross(a,b,p), d2=cross(b,c,p), d3=cross(c,a,p);
+            if(!((d1<0.f || d2<0.f || d3<0.f) && (d1>0.f || d2>0.f || d3>0.f))) return true;
+        }
+    const auto inside=[&](const Corner& p) {
+        bool in=false;
+        auto q=outline.back();
+        for(const auto& r:outline) {
+            if((q.y>p.y)!=(r.y>p.y) && p.x<(r.x-q.x)*(p.y-q.y)/(r.y-q.y)+q.x) in=!in;
+            q=r;
+        }
+        return in;
+    };
+    if(inside(a) || inside(b) || inside(c)) return true;
+    const auto crosses=[&](const Corner& p1,const Corner& p2,const Corner& q1,const Corner& q2) {
+        return ((cross(p1,p2,q1)>0.f)!=(cross(p1,p2,q2)>0.f)) && ((cross(q1,q2,p1)>0.f)!=(cross(q1,q2,p2)>0.f));
+    };
+    auto q=outline.back();
+    for(const auto& r:outline) {
+        if(crosses(a,b,q,r) || crosses(b,c,q,r) || crosses(c,a,q,r)) return true;
+        q=r;
+    }
+    return false;
+}
+
 // Whether an opening in the ice lies anywhere in the triangle, edges and all:
 // one that touches none of its edges is missed by `crossable`, and `bearing`
-// leaves out the shore of a bank triangle.
-template<class Opening>
-bool openingIn(const Corner& a,const Corner& b,const Corner& c,Opening& opening) {
+// leaves out the shore of a bank triangle. `outlines(minX,minY,maxX,maxY)`
+// gives the outlines of the openings near a box, each tested exactly, so one
+// small enough to lie between the points asked of `opening` is still seen.
+template<class Opening,class Outlines>
+bool openingIn(const Corner& a,const Corner& b,const Corner& c,Opening& opening,Outlines& outlines) {
     const auto length=[](const Corner& p,const Corner& q){ return std::hypot(p.x-q.x,p.y-q.y); };
     const float longest=std::max({length(a,b),length(b,c),length(c,a)});
     const int steps=static_cast<int>(std::clamp(std::ceil(longest/sampleStep),1.f,static_cast<float>(maxSteps)));
@@ -110,8 +143,14 @@ bool openingIn(const Corner& a,const Corner& b,const Corner& c,Opening& opening)
             const float u=static_cast<float>(i)/static_cast<float>(steps), v=static_cast<float>(j)/static_cast<float>(steps), w=1.f-u-v;
             if(opening(u*a.x+v*b.x+w*c.x,u*a.y+v*b.y+w*c.y)) return true;
         }
+    const auto [minX,maxX]=std::minmax({a.x,b.x,c.x});
+    const auto [minY,maxY]=std::minmax({a.y,b.y,c.y});
+    for(const auto& outline:outlines(minX,minY,maxX,maxY)) if(overlaps(a,b,c,outline)) return true;
     return false;
 }
+
+// No outlines: only the points asked of `opening` count.
+inline std::vector<std::vector<Corner>> noOutlines(float,float,float,float) { return {}; }
 
 // How far a point lies from the shore of a triangle: its corners at the bank
 // and the edges between two of them.
@@ -175,11 +214,12 @@ bool crossable(const std::array<Corner,3>& corner,const std::array<bool,3>& bank
 //     stays (a corner never goes down).
 //   - A dry triangle lying wholly under the ice level (no corner within
 //     bankReach of the ice top) whose corners rose but that does not stand
-//     on bearing ice (a shelf inside a hole) is flagged Water in the copy, so
+//     on bearing ice at that level (a shelf inside a hole, or one whose
+//     corner a higher sheet across a seam raised) is flagged Water in the copy, so
 //     walkers keep off it, and given back its own flags when the raise is
 //     taken back. A bank triangle, with a corner up at the shore, never is.
-template<class Surface,class Opening>
-Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface,Opening opening) {
+template<class Surface,class Opening,class Outlines>
+Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface,Opening opening,Outlines outlines) {
     Plan out;
     out.lifted.assign(triangles.size(),0);
     out.flooded.assign(triangles.size(),0);
@@ -210,7 +250,7 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
         const std::array<Corner,3> abc{a,b,c};
         const auto ashore=[&](float x,float y){ return bank && fromShore(abc,atBank,x,y)<shoreGap; };
         const std::optional<float> ice=bearing(a,b,c,surface,wholeSpread,ashore);
-        if(!ice || (a.z+b.z+c.z)/3.f>*ice || openingIn(a,b,c,opening) || !crossable(abc,atBank,*ice,surface,opening)) continue;
+        if(!ice || (a.z+b.z+c.z)/3.f>*ice || openingIn(a,b,c,opening,outlines) || !crossable(abc,atBank,*ice,surface,opening)) continue;
         out.lifted[i]=1;
         ++out.count;
         for(auto k:t.corners) top[k]=std::max(top[k],*ice);
@@ -224,7 +264,7 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
             const auto& a=corners[t.corners[0]];
             const auto& b=corners[t.corners[1]];
             const auto& c=corners[t.corners[2]];
-            if(!openingIn(a,b,c,opening)) stands[i]=bearing(a,b,c,surface,wholeSpread,[](float,float){ return false; });
+            if(!openingIn(a,b,c,opening,outlines)) stands[i]=bearing(a,b,c,surface,wholeSpread,[](float,float){ return false; });
             asked[i]=1;
         }
         return stands[i];
@@ -237,6 +277,13 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
         for(auto c:t.corners) level=std::max(level,top[c]);
         return std::isfinite(level) && std::ranges::none_of(t.corners,[&](auto c){ return corners[c].z>=level-bankReach; });
     };
+    // Whether a dry triangle stands on the sheet whose top reached its corners:
+    // one that bears it at another height (a corner shared with a sheet across
+    // a seam) is no part of that sheet.
+    const auto onLevel=[&](std::size_t i,float level) {
+        const auto& ice=standsOn(i);
+        return ice && std::abs(*ice-level)<=seamReach;
+    };
     // A deep dry triangle on bearing ice passes the raise on to its corners.
     // Each pass only lifts a corner's top to an ice top already found, so
     // this ends once no corner takes a higher one.
@@ -246,7 +293,7 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
             const auto& t=triangles[i];
             if((t.flags & waterFlag) || (t.flags & deletedFlag)) continue;
             float level{};
-            if(!deep(t,level) || !standsOn(i)) continue;
+            if(!deep(t,level) || !onLevel(i,level)) continue;
             for(auto c:t.corners)
                 if(top[c]<level) { top[c]=level; grew=true; }
         }
@@ -260,10 +307,15 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
         if(std::ranges::none_of(t.corners,[&](auto c){ return out.height[c]!=corners[c].z; })) continue;
         float level{};
         if(!deep(t,level)) continue;
-        if(!standsOn(i)) out.flooded[i]=1;
+        if(!onLevel(i,level)) out.flooded[i]=1;
     }
     out.valid=true;
     return out;
+}
+
+template<class Surface,class Opening>
+Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corners,Surface surface,Opening opening) {
+    return plan(triangles,corners,surface,opening,noOutlines);
 }
 
 template<class Surface>
@@ -354,9 +406,17 @@ struct Base { std::vector<Triangle> triangles; std::vector<Corner> corners; };
 // Answers whether the navmesh is the base alone, with no cut in it.
 inline bool restore(std::vector<Triangle>& triangles,std::vector<Corner>& corners,const Base& base) {
     const std::vector<Corner> now=corners;
+    // A corner is the base's own where a triangle with the base's number and
+    // corners still uses it and it stands where the base has it. A base taken
+    // while a cut was in it holds that cut's corners too, and a later cut can
+    // give the same number and place to a corner on another floor.
+    std::vector<std::uint8_t> kept(corners.size(),0);
+    for(std::size_t i=0;i<triangles.size() && i<base.triangles.size();++i)
+        if(triangles[i].corners==base.triangles[i].corners)
+            for(const auto c:triangles[i].corners) if(c<kept.size()) kept[c]=1;
     std::vector<std::uint8_t> own(corners.size(),0);
     for(std::size_t i=0;i<corners.size() && i<base.corners.size();++i)
-        if(corners[i].x==base.corners[i].x && corners[i].y==base.corners[i].y) { own[i]=1; corners[i].z=base.corners[i].z; }
+        if(kept[i] && corners[i].x==base.corners[i].x && corners[i].y==base.corners[i].y) { own[i]=1; corners[i].z=base.corners[i].z; }
     const auto valid=[&](const Triangle& t){ return std::ranges::all_of(t.corners,[&](auto c){ return c<corners.size(); }); };
     const auto ours=[&](std::size_t i) {
         return i<base.triangles.size() && i<triangles.size() && triangles[i].corners==base.triangles[i].corners && valid(triangles[i]) &&
