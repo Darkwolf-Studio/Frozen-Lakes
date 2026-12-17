@@ -233,12 +233,13 @@ def source_files(source):
         "runtime/src": (
             "AmmoImpact.h", "DistantHandoff.h", "DistantIce.cpp", "DistantIce.h", "LakeAlbedo.h",
             "LakeAppearance.cpp", "LakeAppearance.h", "LakeBuild.h", "LakeClimateInput.h", "LakeDraws.h", "LakeEdges.h",
-            "LakeGear.cpp", "LakeGear.h", "LakeHoles.h", "LakeMills.cpp", "LakeMills.h", "LakeShore.h", "LakeStreaming.h", "LakeModel.h", "LakePressure.h", "LakeRuntime.h",
+            "LakeGear.cpp", "LakeGear.h", "LakeHoles.h", "LakeMills.cpp", "LakeMills.h", "LakePaths.cpp", "LakePaths.h", "LakePathsModel.h", "LakeShore.h", "LakeStreaming.h", "LakeModel.h", "LakePressure.h", "LakeRuntime.h",
             "LakeSeason.h", "LakeSettings.cpp", "LakeSettings.h", "LakeShock.h", "LakeUV.h", "LakeWater.h",
             "MeleeMesh.h", "MeleeSweep.h", "Plugin.cpp", "SeasonalProviders.h", "StandaloneLakeLighting.h",
         ),
         "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
-                          "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp"),
+                          "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp",
+                          "PathTests.cpp"),
     }
     for directory, names in modules.items():
         for name in names:

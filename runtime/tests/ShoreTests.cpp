@@ -75,6 +75,7 @@ int main() {
         if(!acceptsLiveIce(use,true,solid) || acceptsLiveIce(use,true,absent))return 13;
     }
     if(probes!=4)return 14;
+    if(!acceptsLiveIce(Use::path,false,solid) || acceptsLiveIce(Use::path,false,absent) || probes!=6)return 15;
     for(auto* s:{"MihailWhiteGooseRace","SKYtestGreyGeESE","FarmDuckRace","Swan","FACDuckRace02",
                  "Wild Mallard","Black Swans","Farm_DUCKS_02","actors/Goose/character assets/skeleton.nif",
                  R"(Actors\Farm\Swan\Skeleton.nif)","Skeleton_Duck.nif"})
