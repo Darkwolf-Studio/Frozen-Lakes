@@ -39,20 +39,18 @@ int main() {
     check(pending(true,true,true,false,false,false)==Load::wait,"model without collision");
     check(pending(true,true,false,false,false,true)==Load::wait,"slow loader owns request");
     check(pending(true,true,false,false,true,true)==Load::discard,"failed load");
-    check(pending(true,true,true,true,false,true)==Load::promote,"installed with collision");
+    check(pending(true,true,true,true,false,false)==Load::wait,"promoted while cell was attaching");
+    check(pending(true,true,true,true,false,true)==Load::wait,"timeout bypassed queued attachments");
+    check(pending(true,true,true,true,true,false)==Load::promote,"installed with collision");
     check(pending(false,true,true,true,true,false)==Load::discard,"moved away");
     check(pending(true,false,true,true,true,false)==Load::discard,"old owner");
-    for(auto phase : {Phase::cancel, Phase::disabling, Phase::deleted}) {
-        check(next(phase,false,false,true,true,true)==Cleanup::release,"stale or detached cell");
-    }
-    check(next(Phase::cancel,true,false,false,false,false)==Cleanup::wait,"loading at cancellation");
-    check(next(Phase::cancel,true,false,true,false,false)==Cleanup::wait,"not yet mounted");
-    check(next(Phase::cancel,true,false,true,true,false)==Cleanup::disable,"remove solid support");
-    check(next(Phase::disabling,true,false,true,true,true)==Cleanup::wait,"no repeated disable");
-    check(next(Phase::disabling,true,true,true,false,true)==Cleanup::wait,"root still owned");
-    check(next(Phase::disabling,true,true,false,false,false)==Cleanup::wait,"detach work remains");
-    check(next(Phase::disabling,true,true,false,false,true)==Cleanup::erase,"confirmed detach");
-    check(next(Phase::deleted,true,true,false,false,true)==Cleanup::release,"release after delete");
+    check(quietCell(true,0,0,0),"empty cell queue");
+    check(!quietCell(false,0,0,0) && !quietCell(true,1,0,0) &&
+          !quietCell(true,0,1,0) && !quietCell(true,0,0,1),"ignored queued work");
+    QuietPeriod missing;
+    check(!missing.reached(true,15) && !missing.reached(true,15) &&
+          !missing.reached(false,17) && !missing.reached(true,19) &&
+          !missing.reached(true,21) && missing.reached(true,22),"temporary collision loss");
     // A previously ready neighbor can disappear during a multi-frame
     // handoff. Keep the old support if the new collision no longer fits.
     const Lake::Patch old{{0,0},2};
@@ -70,29 +68,58 @@ int main() {
     check(!canOpen() && !Lake::mayRetire(old,fine,{},0,ready),"neighbor changed during handoff");
     corner=.5f;
     check(canOpen() && Lake::mayRetire(old,fine,{},0,ready),"replacement restored");
-    // Simulate cancellations interleaved with the loader for many tiles.
-    for(int delay=0;delay<128;++delay) {
-        auto phase=Phase::cancel;
-        int disabled=0, deleted=0, released=0;
-        for(int tick=0;tick<delay+9;++tick) {
-            const bool model=tick>=delay && tick<delay+3;
-            const bool mounted=model && tick>delay;
-            auto op=next(phase,true,tick>=delay+2,model,mounted,tick>=delay+5);
+    {
+        Budget budget;
+        Retirement created{UINT32_MAX};
+        check(created.advance(false,true,true,UINT32_MAX,budget)==Cleanup::wait,"cancelled in placement frame");
+        check(created.advance(false,true,true,0,budget)==Cleanup::disable,"cancellation lost across wrap");
+    }
+    // Queue cancellations at different offsets, including frame counter wrap.
+    for(unsigned delay=0;delay<128;++delay) {
+        Retirement state;
+        Budget budget;
+        unsigned disabled=0,deleted=0,released=0;
+        for(unsigned tick=0;tick<=delay+15;++tick) {
+            const auto frame=UINT32_MAX-12+tick;
+            const bool resident=(tick>=delay && tick<delay+4) || tick==delay+7;
+            const bool idle=tick>=delay+2 && tick!=delay+5;
+            const auto op=state.advance(tick>=delay+3,resident,idle,frame,budget);
             if(op==Cleanup::disable) {
-                check(tick==delay+1,"premature disable");
+                check(tick==delay+2,"premature disable");
                 ++disabled;
-                phase=Phase::disabling;
             } else if(op==Cleanup::erase) {
-                check(tick==delay+5 && disabled==1,"deleted during detach");
+                check(tick==delay+11 && disabled==1,"deleted during detach or reattachment");
                 ++deleted;
-                phase=Phase::deleted;
             } else if(op==Cleanup::release) {
-                check(deleted==1,"lost owner during queued work");
+                check(tick==delay+14 && deleted==1,"lost owner during queued work");
                 ++released;
                 break;
             }
+            check(state.advance(tick>=delay+3,resident,idle,frame,budget)==Cleanup::wait,
+                  "repeated teardown on a single frame");
         }
         check(disabled==1 && deleted==1 && released==1,"exactly one teardown");
     }
+    // Retire a whole travel band while a newly broken hole needs to open.
+    std::vector<Retirement> band(753);
+    Budget budget;
+    unsigned releases=0;
+    for(unsigned frame=0;frame<100;++frame) {
+        unsigned disables=0,erases=0;
+        for(auto& state:band) {
+            const bool mounted=state.phase==Phase::cancel;
+            auto op=state.advance(!mounted,mounted,true,frame,budget);
+            disables+=op==Cleanup::disable;
+            erases+=op==Cleanup::erase;
+            if(frame==99) releases+=op==Cleanup::release;
+        }
+        check(disables<=Budget::limit && erases<=Budget::limit,"teardown burst");
+        if(frame==0) {
+            Retirement rim;
+            check(!budget.canDisable(frame),"ordinary cleanup budget not enforced");
+            check(rim.advance(false,true,false,frame,budget,true)==Cleanup::wait,"urgent removal during attach");
+            check(rim.advance(false,true,true,frame,budget,true)==Cleanup::disable,"rim queued behind travel");
+        }
+    }
+    check(releases==band.size(),"teardown starvation");
 }
-

@@ -2,6 +2,7 @@
 #include "LakeModel.h"
 #include <initializer_list>
 #include <string_view>
+#include <unordered_map>
 
 namespace lake_shore {
     // Placed references are indexed by origin. Include cells just past the
@@ -27,6 +28,16 @@ namespace lake_shore {
         return {};
     }
     struct SampleResult { bool found{}; std::optional<float> surface; };
+
+    enum class Use { wheel, footing };
+
+    // Live sheets passed the collision check when promoted. Other references
+    // streaming into their cell must not restart the mill. Moving an actor
+    // always requires a fresh collision check, even on a known sheet.
+    template<class Check>
+    bool acceptsLiveIce(Use use,bool idle,Check checkCollision) {
+        return idle ? checkCollision() : use==Use::wheel;
+    }
 
     enum class Bird { unknown, generic, waterfowl };
 
@@ -79,6 +90,31 @@ namespace lake_shore {
         }
         return bird && (birdName(baseID)==Bird::waterfowl || birdName(baseName)==Bird::waterfowl);
     }
+
+    // Discover birds on the existing lake-cell scan. Only keep weak handles,
+    // and recheck the resolved reference before any controller queries.
+    template<class Handle> class BirdHandles {
+        std::unordered_map<typename Handle::native_handle_type,Handle> birds;
+    public:
+        template<class Actor,class Match> void observe(Actor* actor,Match match) {
+            if(!actor || !match(actor))return;
+            const auto handle=actor->GetHandle();
+            if(handle)birds.try_emplace(handle.native_handle(),handle);
+        }
+        template<class Match,class Visit> void visit(Match match,Visit visitBird) {
+            for(auto it=birds.begin();it!=birds.end();) {
+                auto bird=it->second.get();
+                if(!bird || !match(bird.get())) {
+                    it=birds.erase(it);
+                    continue;
+                }
+                visitBird(bird.get(),it->first);
+                ++it;
+            }
+        }
+        void clear() { birds.clear(); }
+    };
+
     // A swimming actor can retain its swim height if ice appeared on load.
     // Place the feet just above collision once and let Havok settle the bird.
     // Never drag a flying bird, a bird under deep ice, or a walker onto it.
