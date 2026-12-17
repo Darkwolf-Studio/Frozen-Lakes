@@ -116,7 +116,7 @@ int main() {
     // An obstacle cut while raised: triangle 4 (lifted) is deleted and two
     // pieces of it are added after the old triangles, with a new corner 12 made
     // at the ice top, under a bridge at z 1000 cut at the very same place.
-    const auto near=[](float a,float b){ return std::abs(a-b)<.01f; };
+    const auto close=[](float a,float b){ return std::abs(a-b)<.01f; };
     std::vector<Corner> deckCorners=corners;
     std::vector<Triangle> deck=triangles;
     for(int i:{4,5,6}) deckCorners.push_back({corners[i].x,corners[i].y,1000});
@@ -145,8 +145,8 @@ int main() {
     std::vector<Corner> backCorners=upCorners;
     check(!restore(back,backCorners,base),"a cut navmesh is not its base alone");
     check((back[11].flags & W) && (back[12].flags & W),"the pieces of a cut in the ice are Water again with their parent");
-    check(near(backCorners[15].z,400),"a corner a cut added goes back to its parent's bed height");
-    check(!(back[13].flags & W) && !(back[14].flags & W) && near(backCorners[16].z,1000),
+    check(close(backCorners[15].z,400),"a corner a cut added goes back to its parent's bed height");
+    check(!(back[13].flags & W) && !(back[14].flags & W) && close(backCorners[16].z,1000),
           "the pieces of a cut in a bridge at the same place stay dry and up on the bridge");
     for(std::size_t i=0;i<deckCorners.size();++i) check(backCorners[i].z==deckCorners[i].z,"every corner of the base gets its own height back");
     p=plan(back,backCorners,ice);
@@ -172,7 +172,7 @@ int main() {
     upCorners.push_back({566,66,612});
     up.push_back({{5,6,15},0});
     const Base cutWhenRaised{back,backCorners};
-    check(!restore(up,upCorners,cutWhenRaised) && near(upCorners[15].z,400) && (up[11].flags & W),
+    check(!restore(up,upCorners,cutWhenRaised) && close(upCorners[15].z,400) && (up[11].flags & W),
           "a piece is known by where it lies, not by its number");
 
     // A 100-unit edge wholly inside an opening, between two triangles whose
@@ -192,6 +192,20 @@ int main() {
     check(p.lifted[2],"ice that starts a little off the bank still leads ashore");
     p=plan(triangles,corners,late,shoreHole);
     check(!p.lifted[2] && !p.lifted[3] && p.lifted[4],"a hole at the bank closes the way ashore there");
+    // A hole inside a shore triangle that touches none of its edges.
+    const auto innerHole=[](float x,float y){ return x>10 && x<95 && y>15 && y<55; };
+    p=plan(triangles,corners,ice,innerHole);
+    check(!p.lifted[2] && p.lifted[3] && p.lifted[4],"a hole inside a shore triangle off all its edges keeps it off the paths");
+    // Open water along the shore wider than the gap the ice may leave there.
+    const auto thaw=[](float x,float){ return x>=90 && x<1000 ? std::optional<float>{612.f} : std::optional<float>{}; };
+    p=plan(triangles,corners,thaw);
+    check(!p.lifted[2] && !p.lifted[3] && p.lifted[4],"a strip of open water along the shore keeps the shore triangles off the paths");
+    // A dry rock on the bed with a hole inside it that touches none of its edges.
+    std::vector<Triangle> holedRock=triangles;
+    holedRock[4].flags=0;
+    const auto rockHole=[](float x,float y){ return x>380 && x<470 && y>15 && y<45; };
+    p=plan(holedRock,corners,ice,rockHole);
+    check(p.flooded[4],"a dry rock with a hole inside it is kept off the paths");
 
     // Ilinalta, fully frozen: 000FE28A triangle 278 and 0010FC45 triangle 151
     // meet at y -53248 from x -41600 to -41014.5, the one raised to 612, the
@@ -228,7 +242,7 @@ int main() {
     p=plan(drySide,north,[](float,float){ return std::optional<float>{}; });
     closeLinks(drySide,north,p,{{0,0,true,{shelfRaised}}});
     check(!p.flooded[0],"the side that never moved is left alone: the raised side closes the link for both");
-    check(near(*stepBetween({0,0,612},{600,0,612},{900,0,612},{300,0,400}),212),"edges that only partly lie beside each other are compared where they do");
+    check(close(*stepBetween({0,0,612},{600,0,612},{900,0,612},{300,0,400}),212),"edges that only partly lie beside each other are compared where they do");
     check(!stepBetween({0,0,612},{100,0,612},{200,0,612},{300,0,612}),"edges that do not lie beside each other have no step");
 
     // A rock of two dry triangles on the bed whose shared corner touches no

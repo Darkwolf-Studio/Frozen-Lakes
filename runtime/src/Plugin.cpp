@@ -82,6 +82,8 @@ namespace
         const lake_edges::Edge* edge{};
         lake_draws::Leaves leaves;
         lake_streaming::QuietPeriod missing;
+        // The walking paths last asked this sheet without its collision.
+        bool withoutCollision{};
     };
     struct Underfoot {
         RefKey support;
@@ -1778,6 +1780,12 @@ namespace
             for(auto& [p,a]:live) {
                 auto ref=placed(a);
                 if(!ref) { remove.push_back(p); continue; }
+                // The paths only ask the ice again when it changes: a sheet
+                // losing or getting back its collision is such a change.
+                if(const bool bears=supported(ref,p,lake_shore::Use::path); bears==a.withoutCollision) {
+                    a.withoutCollision=!bears;
+                    ++iceGeneration;
+                }
                 if(supported(ref,p)) {
                     if(a.missing.watching) ++streamStats.recovered;
                     a.missing={};
@@ -1854,7 +1862,7 @@ namespace
         }
         updatePressure(pc,pos,now);
         updateShore(space,now);
-        lake_paths::sync(space,{[](float x,float y){ return shoreSurface<lake_shore::Use::wheel>(x,y); },[](float x,float y) {
+        lake_paths::sync(space,{[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
             const Tile at{axis(x),axis(y)};
             const auto sheet=live.find({at,1});
             return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);

@@ -31,11 +31,13 @@ inline constexpr float bankReach=32.f;
 inline constexpr float sampleStep=80.f;
 inline constexpr int maxSteps=32;
 // Where the points are taken: over the whole triangle bar a thin margin at
-// its edges (a hole beside it shares its edge), or over its inner half only
-// for a triangle that meets the bank, whose outer part reaches the bank line
-// the ice stops at.
+// its edges (a hole beside it shares its edge).
 inline constexpr float wholeSpread=.9f;
-inline constexpr float bankSpread=.5f;
+// How far off the shore (a bank corner, or an edge between two) the ice of a
+// triangle that meets the bank may be missing: the ice stops a little short
+// of the bank line. A wider strip of open water along the shore, as in a
+// freeze-up or a thaw, keeps the triangle off the paths.
+inline constexpr float shoreGap=64.f;
 // How far the ice tops under one triangle may differ and it still stands on
 // one sheet: Frozen Lakes' 12-unit freeboard, the step its ice already makes
 // over its own water. Where two sheets differ more (a seam between waters of
@@ -75,8 +77,9 @@ struct Plan {
 // `spread` of the way from the middle to a point of the triangle) must all
 // have ice no further than seamReach from the middle's, so a hole inside the
 // triangle keeps it off the paths and so does a seam between two sheets.
-template<class Surface>
-std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Surface& surface,float spread) {
+// Points `skip` answers for are not asked.
+template<class Surface,class Skip>
+std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Surface& surface,float spread,Skip skip) {
     const float mx=(a.x+b.x+c.x)/3.f, my=(a.y+b.y+c.y)/3.f;
     const std::optional<float> middle=surface(mx,my);
     if(!middle || !std::isfinite(*middle)) return {};
@@ -87,15 +90,50 @@ std::optional<float> bearing(const Corner& a,const Corner& b,const Corner& c,Sur
         for(int j=0;i+j<=steps;++j) {
             const float u=static_cast<float>(i)/static_cast<float>(steps), v=static_cast<float>(j)/static_cast<float>(steps), w=1.f-u-v;
             const float x=mx+spread*(u*a.x+v*b.x+w*c.x-mx), y=my+spread*(u*a.y+v*b.y+w*c.y-my);
+            if(skip(x,y)) continue;
             const std::optional<float> here=surface(x,y);
             if(!here || !std::isfinite(*here) || std::abs(*here-*middle)>seamReach) return {};
         }
     return middle;
 }
 
+// Whether an opening in the ice lies anywhere in the triangle, edges and all:
+// one that touches none of its edges is missed by `crossable`, and `bearing`
+// leaves out the shore of a bank triangle.
+template<class Opening>
+bool openingIn(const Corner& a,const Corner& b,const Corner& c,Opening& opening) {
+    const auto length=[](const Corner& p,const Corner& q){ return std::hypot(p.x-q.x,p.y-q.y); };
+    const float longest=std::max({length(a,b),length(b,c),length(c,a)});
+    const int steps=static_cast<int>(std::clamp(std::ceil(longest/sampleStep),1.f,static_cast<float>(maxSteps)));
+    for(int i=0;i<=steps;++i)
+        for(int j=0;i+j<=steps;++j) {
+            const float u=static_cast<float>(i)/static_cast<float>(steps), v=static_cast<float>(j)/static_cast<float>(steps), w=1.f-u-v;
+            if(opening(u*a.x+v*b.x+w*c.x,u*a.y+v*b.y+w*c.y)) return true;
+        }
+    return false;
+}
+
+// How far a point lies from the shore of a triangle: its corners at the bank
+// and the edges between two of them.
+inline float fromShore(const std::array<Corner,3>& corner,const std::array<bool,3>& bank,float x,float y) {
+    float best=std::numeric_limits<float>::infinity();
+    for(int k=0;k<3;++k) {
+        if(!bank[k]) continue;
+        const auto& p=corner[k];
+        best=std::min(best,std::hypot(x-p.x,y-p.y));
+        if(!bank[(k+1)%3]) continue;
+        const auto& q=corner[(k+1)%3];
+        const float dx=q.x-p.x, dy=q.y-p.y, span=dx*dx+dy*dy;
+        if(span<=0.f) continue;
+        const float t=std::clamp(((x-p.x)*dx+(y-p.y)*dy)/span,0.f,1.f);
+        best=std::min(best,std::hypot(x-(p.x+t*dx),y-(p.y+t*dy)));
+    }
+    return best;
+}
+
 // Whether a walker can cross the triangle's edges: no opening in the ice on any
 // of them, and bearing ice along them. The ice stops at the bank line, so the
-// half of an edge nearest a bank corner need not bear, but an opening there
+// shoreGap of an edge nearest a bank corner need not bear, but an opening there
 // still counts; an edge between two bank corners runs along the shore.
 template<class Surface,class Opening>
 bool crossable(const std::array<Corner,3>& corner,const std::array<bool,3>& bank,float ice,Surface& surface,Opening& opening) {
@@ -103,12 +141,13 @@ bool crossable(const std::array<Corner,3>& corner,const std::array<bool,3>& bank
         const auto& p=corner[e];
         const auto& q=corner[(e+1)%3];
         const bool from=bank[e], to=bank[(e+1)%3];
-        const int steps=static_cast<int>(std::clamp(std::ceil(std::hypot(q.x-p.x,q.y-p.y)/edgeStep),1.f,static_cast<float>(4*maxSteps)));
+        const float length=std::hypot(q.x-p.x,q.y-p.y);
+        const int steps=static_cast<int>(std::clamp(std::ceil(length/edgeStep),1.f,static_cast<float>(4*maxSteps)));
         for(int i=0;i<=steps;++i) {
             const float t=static_cast<float>(i)/static_cast<float>(steps);
             const float x=p.x+t*(q.x-p.x), y=p.y+t*(q.y-p.y);
             if(opening(x,y)) return false;
-            if((from && to) || t<(from ? .5f : 1.f-wholeSpread) || t>(to ? .5f : wholeSpread)) continue;
+            if((from && to) || (from ? t*length<shoreGap : t<1.f-wholeSpread) || (to ? (1.f-t)*length<shoreGap : t>wholeSpread)) continue;
             const std::optional<float> here=surface(x,y);
             if(!here || !std::isfinite(*here) || std::abs(*here-ice)>seamReach) return false;
         }
@@ -120,10 +159,11 @@ bool crossable(const std::array<Corner,3>& corner,const std::array<bool,3>& bank
 // nothing where there is no ice, open water or a hole. opening(x,y) answers
 // whether a hole in the ice lies there, as against land or open water.
 //   - A triangle is raised when it was Water in the original navmesh, is not
-//     deleted, it stands on bearing ice (`bearing`: no hole inside it; for a
-//     triangle with a corner at the bank only its inner half is asked), and
-//     its middle is no higher than the ice top (water above a frozen basin is
-//     a different water), and its edges can be crossed (`crossable`).
+//     deleted, it stands on bearing ice (`bearing`: for a triangle with a
+//     corner at the bank, all but the shoreGap along its shore is asked), no
+//     opening lies anywhere in it (`openingIn`), its middle is no higher than
+//     the ice top (water above a frozen basin is a different water), and its
+//     edges can be crossed (`crossable`).
 //   - A corner shared with a dry triangle at the shore (no lower than
 //     bankReach under the ice top) never moves: the bank stays where it is and
 //     the raised sheet slopes up to it, so no step is left at the shore. A dry
@@ -167,8 +207,10 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
         std::array<bool,3> atBank{};
         for(int k=0;k<3;++k) atBank[k]=dry[t.corners[k]] && corners[t.corners[k]].z>=*middle-bankReach;
         const bool bank=atBank[0] || atBank[1] || atBank[2];
-        const std::optional<float> ice=bearing(a,b,c,surface,bank ? bankSpread : wholeSpread);
-        if(!ice || (a.z+b.z+c.z)/3.f>*ice || !crossable({a,b,c},atBank,*ice,surface,opening)) continue;
+        const std::array<Corner,3> abc{a,b,c};
+        const auto ashore=[&](float x,float y){ return bank && fromShore(abc,atBank,x,y)<shoreGap; };
+        const std::optional<float> ice=bearing(a,b,c,surface,wholeSpread,ashore);
+        if(!ice || (a.z+b.z+c.z)/3.f>*ice || openingIn(a,b,c,opening) || !crossable(abc,atBank,*ice,surface,opening)) continue;
         out.lifted[i]=1;
         ++out.count;
         for(auto k:t.corners) top[k]=std::max(top[k],*ice);
@@ -179,7 +221,10 @@ Plan plan(const std::vector<Triangle>& triangles,const std::vector<Corner>& corn
     const auto standsOn=[&](std::size_t i) -> const std::optional<float>& {
         if(!asked[i]) {
             const auto& t=triangles[i];
-            stands[i]=bearing(corners[t.corners[0]],corners[t.corners[1]],corners[t.corners[2]],surface,wholeSpread);
+            const auto& a=corners[t.corners[0]];
+            const auto& b=corners[t.corners[1]];
+            const auto& c=corners[t.corners[2]];
+            if(!openingIn(a,b,c,opening)) stands[i]=bearing(a,b,c,surface,wholeSpread,[](float,float){ return false; });
             asked[i]=1;
         }
         return stands[i];

@@ -169,8 +169,9 @@ namespace {
     // line, so a hole opened during streaming or a fight is put back without
     // waiting for calm.
     constexpr auto longest=std::chrono::seconds(3);
-    // How long one update may spend planning; what is left goes on in the
-    // next update, so a big lake never stalls a frame.
+    // How long one update may spend planning once its first navmesh is done;
+    // what is left goes on in the next update. One navmesh is always planned
+    // whole, so the largest of a lake sets the most one update can cost.
     constexpr auto budget=std::chrono::milliseconds(2);
     std::uint64_t seenGeneration{~0ull};
     std::chrono::steady_clock::time_point generationMoved{},firstPending{};
