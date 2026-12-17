@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 #include <Windows.h>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -118,12 +119,31 @@ namespace {
         Base base;
     };
     std::unordered_map<RE::FormID,Raised> raised;
+    // A navmesh object as it was seen: its address and a digest of its
+    // triangles' flags and its corners' heights. A later copy that reuses a
+    // freed one's address differs in what a swap changes (a cut, a raise), so
+    // it is not taken for it. Nothing here holds a count: a navmesh kept
+    // alive past its cell would be freed later under a form ID a new one
+    // loaded from the file already carries.
+    struct Seen {
+        const RE::NavMesh* mesh{};
+        std::uint64_t digest{};
+        bool operator==(const Seen&) const=default;
+    };
+    Seen seenAs(const RE::NavMesh* mesh) {
+        std::uint64_t h=1469598103934665603ull;
+        const auto mix=[&](std::uint64_t v){ h=(h^v)*1099511628211ull; };
+        mix(mesh->triangles.size());
+        mix(mesh->vertices.size());
+        for(const auto& t:mesh->triangles) mix(t.triangleFlags.underlying());
+        for(const auto& v:mesh->vertices) mix(std::bit_cast<std::uint32_t>(v.location.z));
+        return {mesh,h};
+    }
     // The navmesh object each was last brought in line as, with the ice it was
     // planned for (0 for a put-back) and whether it was in the ring: a sync
     // skips one where all three are the same, so a cell crossing or a retry
-    // plans only what changed. The object is held, so its address cannot be
-    // given to a later copy while it is named here.
-    struct Planned { Count mesh; std::uint64_t generation{}; bool inside{}; };
+    // plans only what changed.
+    struct Planned { Seen mesh; std::uint64_t generation{}; bool inside{}; };
     std::unordered_map<RE::FormID,Planned> planned;
     std::uint64_t planning{};
     // One round brings every loaded navmesh in line once; a round cut short by
@@ -185,9 +205,7 @@ namespace {
     // The object each loaded navmesh was at the last listing: one the engine
     // swapped since (an obstacle, a door) may no longer meet its neighbours'
     // links, and while anything is raised the listing is looked at this often.
-    // Held until the next listing, so a later copy cannot take its address and
-    // pass for it.
-    std::unordered_map<RE::FormID,Count> seenObject;
+    std::unordered_map<RE::FormID,Seen> seenObject;
     constexpr auto watchEvery=std::chrono::seconds(2);
     std::chrono::steady_clock::time_point watchAt{};
 
@@ -349,12 +367,12 @@ namespace {
         if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==mesh) return true;
         const std::uint64_t generation=surface ? planning : std::uint64_t{};
         const bool inside=surface!=nullptr;
-        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh.get()==static_cast<RE::BSNavmesh*>(mesh) &&
+        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==seenAs(mesh) &&
            last->second.generation==generation && last->second.inside==inside) return true;
         // Whatever stops the change below, a navmesh that carries a raise of
         // ours is tried again until it is in line with the ice.
         const auto again=[&]{ planned.erase(id); if(record) tally.restoreFailed=true; return false; };
-        const auto done=[&](RE::NavMesh* live){ planned.insert_or_assign(id,Planned{Count{live},generation,inside}); return true; };
+        const auto done=[&](const RE::NavMesh* live){ planned.insert_or_assign(id,Planned{seenAs(live),generation,inside}); return true; };
         Original o;
         if(!original(mesh,record,o)) { warnOnce(id,"a triangle of it names a corner it does not have"); return record ? again() : done(mesh); }
         // A raised navmesh whose Water triangles are all cut away for now is
@@ -623,15 +641,16 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         bool any=false;
         for(const auto& e:list) {
             if(!e.id) continue;
-            const auto* now=e.mesh.get();
+            const auto* now=static_cast<const RE::NavMesh*>(e.mesh.get());
+            const Seen as=seenAs(now);
             const auto last=seenObject.find(e.id);
             const auto ours=planned.find(e.id);
-            if(last!=seenObject.end() && last->second.get()!=now && (ours==planned.end() || ours->second.mesh.get()!=now)) {
+            if(last!=seenObject.end() && last->second!=as && (ours==planned.end() || ours->second.mesh!=as)) {
                 std::unordered_set<RE::FormID> neighbours;
-                linksOf(e.id,static_cast<const RE::NavMesh*>(now),&neighbours);
+                linksOf(e.id,now,&neighbours);
                 for(const auto other:neighbours) { planned.erase(other); round.visited.erase(other); any=true; }
             }
-            seenObject.insert_or_assign(e.id,e.mesh);
+            seenObject.insert_or_assign(e.id,as);
         }
         return any;
     };
