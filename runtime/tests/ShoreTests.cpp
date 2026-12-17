@@ -1,7 +1,80 @@
 #include "LakeShore.h"
+#include <memory>
 #include <set>
 using namespace lake_shore;
+
+namespace {
+    struct Actor;
+    struct Handle {
+        using native_handle_type=unsigned;
+        std::weak_ptr<Actor> actor;
+        unsigned key;
+        auto get() const {return actor.lock();}
+        auto native_handle() const {return key;}
+        explicit operator bool() const {return key!=0;}
+    };
+    struct Actor:std::enable_shared_from_this<Actor> {
+        const char* race;
+        unsigned key;
+        int handles{},cell=1;
+        Actor(const char* r,unsigned id):race(r),key(id){}
+        Handle GetHandle() {++handles;return {weak_from_this(),key};}
+    };
+    bool shoreActors() {
+        BirdHandles<Handle> birds;
+        auto match=[](Actor* actor){return actor->cell>0 && waterfowl({actor->race},"Duck","Goose");};
+        auto elk=std::make_shared<Actor>("ElkRace",1);
+        auto duck=std::make_shared<Actor>("MallardRace",2);
+        auto invalid=std::make_shared<Actor>("SwanRace",0);
+        std::vector<unsigned> visited;
+        auto check=[&] {
+            visited.clear();
+            birds.visit(match,[&](Actor*,unsigned key){visited.push_back(key);});
+        };
+        birds.observe(elk.get(),match);
+        birds.observe(invalid.get(),match);
+        birds.observe(duck.get(),match);
+        birds.observe(duck.get(),match);
+        check();
+        if(elk->handles || visited!=std::vector<unsigned>{2})return false;
+        duck->cell=2;  // Movement between loaded lake cells keeps the same live actor.
+        check();
+        if(visited!=std::vector<unsigned>{2})return false;
+        duck->race="ElkRace";
+        check();
+        if(!visited.empty())return false;
+        duck->race="DuckRace";
+        check();
+        if(!visited.empty())return false;
+        birds.observe(duck.get(),match);
+        duck->cell=0;
+        check();
+        if(!visited.empty())return false;
+        duck->cell=1;
+        birds.observe(duck.get(),match);
+        birds.clear();
+        check();
+        if(!visited.empty())return false;
+        birds.observe(duck.get(),match);
+        duck.reset();
+        check();
+        return visited.empty();
+    }
+}
+
 int main() {
+    if(!shoreActors())return 11;
+    int probes=0;
+    auto solid=[&] { ++probes; return true; };
+    auto absent=[&] { ++probes; return false; };
+    for(int i=0;i<32;++i) {
+        if(!acceptsLiveIce(Use::wheel,false,absent) ||
+           acceptsLiveIce(Use::footing,false,solid) || probes!=0)return 12;
+    }
+    for(auto use:{Use::wheel,Use::footing}) {
+        if(!acceptsLiveIce(use,true,solid) || acceptsLiveIce(use,true,absent))return 13;
+    }
+    if(probes!=4)return 14;
     for(auto* s:{"MihailWhiteGooseRace","SKYtestGreyGeESE","FarmDuckRace","Swan","FACDuckRace02",
                  "Wild Mallard","Black Swans","Farm_DUCKS_02","actors/Goose/character assets/skeleton.nif",
                  R"(Actors\Farm\Swan\Skeleton.nif)","Skeleton_Duck.nif"})

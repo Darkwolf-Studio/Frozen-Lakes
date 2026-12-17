@@ -1,10 +1,10 @@
-Frozen Lakes 1.0.4
+Frozen Lakes 1.0.5
 
 Updating from an earlier version
 
 Close Skyrim and install the new main file over the old version. Keep your
 SKSE/Plugins/FrozenLakes.ini settings. VR users must also update the VR patch
-and let it overwrite the main DLL. Use the 1.0.5 VR patch with main file 1.0.4.
+and let it overwrite the main DLL. Use the 1.0.6 VR patch with main file 1.0.5.
 Let the main file supply both FrozenLakes.tsv and FrozenLakeBasins.tsv.
 An older copy of either file can leave gaps in the ice near the shore.
 

@@ -12,8 +12,8 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
 DOCS = "Docs/Frozen Lakes"
-VERSION = "1.0.5"
-RUNTIME_VERSION = "1.0.4"
+VERSION = "1.0.6"
+RUNTIME_VERSION = "1.0.5"
 DEFAULTS = "runtime/Data/SKSE/Plugins/FrozenLakes.ini"
 SOURCE_ARCHIVE = f"Frozen-Lakes-{VERSION}-Source.zip"
 VR_ARCHIVE = f"Frozen-Lakes-{VERSION}-VR-Patch.zip"
@@ -237,7 +237,7 @@ def source_files(source):
             "LakeSeason.h", "LakeSettings.cpp", "LakeSettings.h", "LakeShock.h", "LakeUV.h", "LakeWater.h",
             "MeleeMesh.h", "MeleeSweep.h", "Plugin.cpp", "SeasonalProviders.h", "StandaloneLakeLighting.h",
         ),
-        "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
+        "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
                           "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp",
                           "WeightTests.cpp"),
     }
