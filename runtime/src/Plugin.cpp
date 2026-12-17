@@ -517,11 +517,12 @@ namespace
     }
     // A hole that has closed: keep when and where it froze over, from the
     // moment it closes (its damage entry may stay on while its stress fades),
-    // never for one that closed two days ago or more (caller holds
-    // damageMutex). Returns the records made now.
+    // never for one that closed two days ago or more; one broken open again
+    // is let go (caller holds damageMutex). Returns the records made or let go
+    // now: the pieces they reach are marked again.
     std::vector<Refrozen> noteRefrozen(RE::FormID id,World& w,double when) {
         pruneRefrozen(w.refrozen,when);
-        std::vector<Refrozen> made;
+        std::vector<Refrozen> made=dropReopened(w.refrozen,w.damage,when);
         for(const auto& [tile,d]:w.damage) {
             if(!(d.until>0) || d.until>when || !(when-d.until<refrozenHours)) continue;
             if(const auto known=w.refrozen.find(tile); known!=w.refrozen.end() && known->second.at==d.until) continue;
@@ -533,23 +534,27 @@ namespace
     }
     // A piece the young ice of a refrozen hole reaches carries it for a
     // renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's root,
-    // {game hour it closed, centre x, centre y, radius}; a coarse sheet too,
-    // and where two reach one piece, the one that closed last.
+    // four floats a hole, {game hour it closed, centre x, centre y, radius},
+    // up to maxNewIce holes: its own tiles' first, then the ones that closed
+    // last. A coarse sheet carries them too.
     void markNewIce(Patch p,const Active& a,RE::NiAVObject* root) {
         static const RE::BSFixedString name{"FrozenLakesNewIce"};
         if(!root) return;
         if(root->HasExtraData(name)) root->RemoveExtraData(name);
         if(a.rim || !worlds.contains(currentWorld)) return;
-        std::optional<Refrozen> young;
+        std::vector<Refrozen> young;
         {
             std::scoped_lock guard(damageMutex);
-            young=youngest(worlds.at(currentWorld).refrozen,p,hour());
+            young=youngIce(worlds.at(currentWorld).refrozen,p,hour());
         }
-        if(!young) return;
-        if(auto* extra=RE::NiFloatsExtraData::Create(name,{float(young->at),young->x,young->y,young->radius}))
+        if(young.empty()) return;
+        std::vector<float> floats;
+        floats.reserve(young.size()*4);
+        for(const auto& r:young) floats.insert(floats.end(),{float(r.at),r.x,r.y,r.radius});
+        if(auto* extra=RE::NiFloatsExtraData::Create(name,floats))
             root->AddExtraData(extra);
     }
-    // A record made while pieces it reaches are already live marks them now.
+    // A record made or let go while pieces it reaches are live marks them now.
     void markLive(const std::vector<Refrozen>& made) {
         if(made.empty()) return;
         for(auto& [p,a]:live) {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -102,13 +103,28 @@ namespace Lake
         const float dx=std::max({lowX-r.x,0.f,r.x-highX}), dy=std::max({lowY-r.y,0.f,r.y-highY});
         return dx*dx+dy*dy<=newIceReach(r)*newIceReach(r);
     }
-    // The young ice a patch carries: of the holes that closed under two days
-    // ago and whose young ice reaches it, the one that closed last.
-    inline std::optional<Refrozen> youngest(const RefrozenMap& refrozen,Patch p,double hour) {
-        std::optional<Refrozen> best;
+    // The most holes one piece names for a renderer.
+    constexpr std::size_t maxNewIce=4;
+    // The young ice a patch carries: the holes that closed under two days ago
+    // and whose young ice reaches it, up to maxNewIce. The holes of its own
+    // tiles come first, so a hole closing next door never takes a piece's own
+    // young ice away; within each, the one that closed last first.
+    inline std::vector<Refrozen> youngIce(const RefrozenMap& refrozen,Patch p,double hour) {
+        std::vector<std::pair<bool,Refrozen>> found;
         for(const auto& [tile,r]:refrozen)
-            if(r.at<=hour && hour-r.at<refrozenHours && reaches(p,r) && (!best || r.at>best->at)) best=r;
-        return best;
+            if(r.at<=hour && hour-r.at<refrozenHours && reaches(p,r))
+                found.emplace_back(tile.x>=p.first.x && tile.x<p.first.x+p.size && tile.y>=p.first.y && tile.y<p.first.y+p.size,r);
+        std::ranges::sort(found,[](const auto& a,const auto& b) {
+            if(a.first!=b.first) return a.first;
+            if(a.second.at!=b.second.at) return a.second.at>b.second.at;
+            return std::tie(a.second.x,a.second.y)<std::tie(b.second.x,b.second.y);
+        });
+        std::vector<Refrozen> out;
+        for(const auto& [own,r]:found) {
+            if(out.size()==maxNewIce) break;
+            out.push_back(r);
+        }
+        return out;
     }
     inline bool insideContour(const std::vector<PlanarPoint>& polygon,float x,float y) {
         if(polygon.size()<3) return false;
@@ -226,6 +242,18 @@ namespace Lake
     inline bool open(const DamageMap& states, Tile t, double hour) {
         const auto i = states.find(t);
         return i != states.end() && i->second.until > hour;
+    }
+    // A refrozen hole broken open again has no young ice until it closes
+    // again: its record goes. Returns the records taken away, so the pieces
+    // they reached can be marked again.
+    inline std::vector<Refrozen> dropReopened(RefrozenMap& refrozen,const DamageMap& states,double hour) {
+        std::vector<Refrozen> dropped;
+        std::erase_if(refrozen,[&](const auto& row) {
+            if(!open(states,row.first,hour)) return false;
+            dropped.push_back(row.second);
+            return true;
+        });
+        return dropped;
     }
     // Animation, projectile, and direct-hit events can report one impact more
     // than once. Keep the strongest confirmed force within the debounce window.

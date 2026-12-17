@@ -217,7 +217,24 @@ int main() {
     if(!reaches({{0,0},1},nearEdge) || !reaches({{1,0},1},nearEdge) || reaches({{2,0},1},nearEdge) ||
        !reaches({{0,0},4},nearEdge)) return 67;
     RefrozenMap two{{{0,0},{10.,150.f,0.f,80.f}},{{1,0},{20.,330.f,0.f,80.f}}};
-    const auto pick=youngest(two,{{1,0},1},30.);
-    if(!pick || pick->at!=20. || youngest(two,{{1,0},1},70.) || youngest(two,{{9,9},1},30.)) return 68;
+    const auto pick=youngIce(two,{{1,0},1},30.);
+    if(pick.size()!=2 || pick[0].at!=20. || pick[1].at!=10. || !youngIce(two,{{1,0},1},70.).empty() ||
+       !youngIce(two,{{9,9},1},30.).empty()) return 68;
+    // A piece's own hole stays first though a hole next door closed after it.
+    RefrozenMap later{{{0,0},{10.,150.f,0.f,80.f}},{{1,0},{20.,170.f,0.f,80.f}}};
+    const auto own=youngIce(later,{{0,0},1},30.);
+    if(own.size()!=2 || own[0].at!=10. || own[1].at!=20.) return 69;
+    // A sheet over many young holes names the most a renderer reads.
+    RefrozenMap many;
+    for(int i=0;i<6;++i) many[{i,0}]=Refrozen{10.+i,float(i)*spacing,0.f,40.f};
+    const auto capped=youngIce(many,{{0,0},8},30.);
+    if(capped.size()!=maxNewIce || capped[0].at!=15. || capped[3].at!=12.) return 70;
+    // A refrozen hole broken open again loses its record; a closed one keeps it.
+    DamageMap states;
+    states[{1,0}].until=40.;
+    states[{0,0}].until=10.;
+    RefrozenMap reopened=two;
+    const auto dropped=dropReopened(reopened,states,30.);
+    if(dropped.size()!=1 || dropped[0].at!=20. || reopened.contains({1,0}) || !reopened.contains({0,0})) return 71;
     return 0;
 }
