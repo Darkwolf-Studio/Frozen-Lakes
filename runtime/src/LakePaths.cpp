@@ -135,8 +135,23 @@ namespace {
         const auto mix=[&](std::uint64_t v){ h=(h^v)*1099511628211ull; };
         mix(mesh->triangles.size());
         mix(mesh->vertices.size());
-        for(const auto& t:mesh->triangles) mix(t.triangleFlags.underlying());
-        for(const auto& v:mesh->vertices) mix(std::bit_cast<std::uint32_t>(v.location.z));
+        mix(mesh->extraEdgeInfo.size());
+        // Everything a plan and a link read: where each corner is, each
+        // triangle's corners, neighbours and flags, and each portal's far side.
+        for(const auto& t:mesh->triangles) {
+            mix(t.triangleFlags.underlying());
+            mix(t.traversalFlags.underlying());
+            for(const auto c:t.vertices) mix(c);
+            for(const auto n:t.triangles) mix(n);
+        }
+        for(const auto& v:mesh->vertices)
+            for(const float f:{v.location.x,v.location.y,v.location.z}) mix(std::bit_cast<std::uint32_t>(f));
+        for(const auto& e:mesh->extraEdgeInfo) {
+            mix(static_cast<std::uint64_t>(e.type.underlying()));
+            mix(e.portal.otherMeshID);
+            mix(e.portal.triangle);
+            mix(static_cast<std::uint8_t>(e.portal.edgeIndex));
+        }
         return {mesh,h};
     }
     // The navmesh object each was last brought in line as, with the ice it was
@@ -163,7 +178,7 @@ namespace {
     // Navmeshes the game refuses to raise here (the replace's master and
     // temporary-data test), skipped while that same object is loaded: a cell
     // that loads again, or a load, gets another try.
-    std::unordered_map<RE::FormID,const RE::NavMesh*> refused;
+    std::unordered_map<RE::FormID,Seen> refused;
     // Navmeshes whose cell lost them in a swap the array could not take back;
     // left as they are until the cells load again.
     std::unordered_set<RE::FormID> stuck;
@@ -364,7 +379,7 @@ namespace {
             if(record) errorOnce(id,"lost from its cell in a swap while it carried a raise; it stays so until the cells load again");
             return true;
         }
-        if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==mesh) return true;
+        if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==seenAs(mesh)) return true;
         const std::uint64_t generation=surface ? planning : std::uint64_t{};
         const bool inside=surface!=nullptr;
         if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==seenAs(mesh) &&
@@ -469,7 +484,7 @@ namespace {
             // tried again while this object stays loaded; a navmesh carrying a raise
             // of ours keeps being tried, as it must never stay over open water.
             if(surface && !record) {
-                refused.insert_or_assign(id,mesh);
+                refused.insert_or_assign(id,seenAs(mesh));
                 warnOnce(id,"the game does not swap it here (its file is not a master and its cell holds no temporary data)");
                 return true;
             }
