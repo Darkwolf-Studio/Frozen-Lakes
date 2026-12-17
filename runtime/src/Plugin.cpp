@@ -68,6 +68,7 @@ namespace
         std::unordered_set<Tile,TileHash> lakeCells;
         DamageMap damage;
         Origins waterRefs;
+        RefrozenMap refrozen;
     };
     // Temporary references may share a form ID. Use the engine's
     // generation-bearing handle for a single placement, never for saves.
@@ -536,11 +537,41 @@ namespace
             }
             distant_ice::map_surface(ref->Get3D(),p,mark);
         }
+        markNewIce(p,a,ref->Get3D());
         if (!loggedCollision) {
             loggedCollision=true;
             spdlog::info("Walkable ice active in world {:08X}, tile ({}, {}), reference {:08X}, with loaded 3D and collision",
                          currentWorld,p.first.x,p.first.y,ref->GetFormID());
         }
+    }
+    // A hole whose time ran out is about to leave the damage map: keep when
+    // and where it froze over (caller holds damageMutex).
+    void noteRefrozen(RE::FormID id,World& w,double when) {
+        pruneRefrozen(w.refrozen,when);
+        for(const auto& [tile,d]:w.damage) {
+            if(!(d.until>0) || d.until>when || residual(d,when)>0.f) continue;
+            const auto* rim=lake_holes::select(id,w.frozen,w.damage,tile,d.until-1e-4);
+            if(!rim) continue;
+            if(auto disc=refrozenDisc(rim->aperture,tile,d.until)) w.refrozen[tile]=*disc;
+        }
+    }
+    // A plain fine tile over a hole that froze over carries the young ice
+    // for a renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's
+    // root, {game hour it closed, centre x, centre y, radius}.
+    void markNewIce(Patch p,const Active& a,RE::NiAVObject* root) {
+        static const RE::BSFixedString name{"FrozenLakesNewIce"};
+        if(!root) return;
+        if(root->HasExtraData(name)) root->RemoveExtraData(name);
+        if(p.size!=1 || a.rim || !worlds.contains(currentWorld)) return;
+        std::optional<Refrozen> young;
+        {
+            std::scoped_lock guard(damageMutex);
+            auto& w=worlds.at(currentWorld);
+            if(const auto it=w.refrozen.find(p.first); it!=w.refrozen.end()) young=it->second;
+        }
+        if(!young) return;
+        if(auto* extra=RE::NiFloatsExtraData::Create(name,{float(young->at),young->x,young->y,young->radius}))
+            root->AddExtraData(extra);
     }
     bool commitPressure(Patch p,const Underfoot& hit);
     void checkPending() {
@@ -1738,6 +1769,7 @@ namespace
             DamageMap snapshot;
             {
                 std::scoped_lock guard(damageMutex);
+                noteRefrozen(id,w,when);
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
@@ -1875,7 +1907,7 @@ namespace
     }
     void revert(SKSE::SerializationInterface*) {
         std::scoped_lock guard(damageMutex);
-        for(auto& [id,w]:worlds) w.damage.clear();
+        for(auto& [id,w]:worlds) { w.damage.clear(); w.refrozen.clear(); }
         for(auto& [number,b]:basins) { b.thermal={}; b.visible.reset(); b.applied=false; }
         sampledHour=-1; lastLocalBasin=0; legacyExterior=false;
     }

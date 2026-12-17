@@ -61,6 +61,32 @@ namespace Lake
         if(row.reserved[0]==0xc3) d.crack=CrackPoint{row.reserved[1],row.reserved[2]};
         return d;
     }
+    // A hole that has frozen over again: the game hour it closed and the
+    // opening it closed over, as a disc in world units (the aperture's
+    // centroid and the radius of a circle of the same area). A renderer can
+    // draw the young ice there growing in from the rim. Held for two days.
+    struct Refrozen { double at{}; float x{},y{},radius{}; };
+    using RefrozenMap = std::unordered_map<Tile,Refrozen,TileHash>;
+    constexpr double refrozenHours=48.0;
+    inline std::optional<Refrozen> refrozenDisc(const std::vector<PlanarPoint>& aperture,Tile tile,double at) {
+        if(aperture.size()<3 || !std::isfinite(at)) return {};
+        double area=0,cx=0,cy=0;
+        auto a=aperture.back();
+        for(auto b:aperture) {
+            const double cross=double(a.x)*b.y-double(b.x)*a.y;
+            area+=cross; cx+=(double(a.x)+b.x)*cross; cy+=(double(a.y)+b.y)*cross;
+            a=b;
+        }
+        area*=.5;
+        if(!(std::abs(area)>1e-6)) return {};
+        cx/=6.*area; cy/=6.*area;
+        constexpr double pi=3.14159265358979323846;
+        return Refrozen{at,float((tile.x+cx)*spacing),float((tile.y+cy)*spacing),
+                        float(std::sqrt(std::abs(area)/pi)*spacing)};
+    }
+    inline void pruneRefrozen(RefrozenMap& refrozen,double hour) {
+        std::erase_if(refrozen,[&](const auto& row){ return !(hour-row.second.at<refrozenHours) || row.second.at>hour; });
+    }
     inline std::uint8_t contactBin(Tile tile,float x,float y) {
         auto bin=[](float pos,int idx) {return std::clamp(int(std::floor((pos/spacing-idx+.5f)*3.f)),0,2);};
         return static_cast<std::uint8_t>(bin(x,tile.x)+3*bin(y,tile.y));
