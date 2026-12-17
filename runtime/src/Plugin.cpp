@@ -837,18 +837,64 @@ namespace
         if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
         return contact(RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable));
     }
+    // How wide an opening the actor's body needs to drop through. The
+    // player keeps her own numbers: her capsule, or 24 units. Every other
+    // actor is measured by its character controller's shapes (most are
+    // lists, a horse's 105 by 232 units, a mammoth's a MOPP tree). A long
+    // body stands on legs at both ends and bridges any hole shorter than
+    // itself (a horse and a sabre cat that broke the ice stood over the
+    // hole), so the hole must reach its far corner; an upright one drops
+    // through by its narrow side (a giant, 100 by 149, fell into holes far
+    // shorter).
     float soleClearance(RE::Actor* pc) {
         const auto worldScale=RE::bhkWorld::GetWorldScale();
         float radius=24.f * pc->GetScale();
         auto* controller=pc->GetCharController();
         if(!controller) return radius+3.f;
+        const bool player=pc->IsPlayerRef();
+        RE::hkTransform identity{};
+        identity.rotation.col0=RE::hkVector4(1.f,0.f,0.f,0.f);
+        identity.rotation.col1=RE::hkVector4(0.f,1.f,0.f,0.f);
+        identity.rotation.col2=RE::hkVector4(0.f,0.f,1.f,0.f);
+        // One box round all the controller's shapes, in its own frame.
+        float low[2]{std::numeric_limits<float>::infinity(),std::numeric_limits<float>::infinity()};
+        float high[2]{-std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()};
         for(const auto& shell:controller->shapes) {
             if(!shell || !shell->referencedObject || !(worldScale>0.f)) continue;
             auto* shape=static_cast<const RE::hkpShape*>(shell->referencedObject.get());
-            if(shape->type==RE::hkpShapeType::kCapsule) {
-                const float physical=static_cast<const RE::hkpCapsuleShape*>(shape)->radius/worldScale;
-                if(std::isfinite(physical)) radius=std::max(radius,physical);
+            if(player) {
+                if(shape->type==RE::hkpShapeType::kCapsule) {
+                    const float physical=static_cast<const RE::hkpCapsuleShape*>(shape)->radius/worldScale;
+                    if(std::isfinite(physical)) radius=std::max(radius,physical);
+                }
+                continue;
             }
+            RE::hkAabb box{};
+            shape->GetAabbImpl(identity,0.f,box);
+            alignas(16) float lo[4], hi[4];
+            _mm_store_ps(lo,box.min.quad);
+            _mm_store_ps(hi,box.max.quad);
+            for(int axis=0;axis<2;++axis) {
+                if(!std::isfinite(lo[axis]) || !std::isfinite(hi[axis])) continue;
+                low[axis]=std::min(low[axis],lo[axis]/worldScale);
+                high[axis]=std::max(high[axis],hi[axis]/worldScale);
+            }
+        }
+        if(!player && low[0]<=high[0] && low[1]<=high[1]) {
+            // Every four-legged body read is at least twice as long as it is
+            // wide (a bear 2.0, a horse 2.2, a mammoth 2.4); an upright one at
+            // most 1.5 (a giant 1.49, a person 1.4).
+            constexpr float longBody=1.75f;
+            const float sizeX=high[0]-low[0], sizeY=high[1]-low[1];
+            // Reaches from the actor's own position, as the hole's clearance is
+            // measured from it: a box can sit off-centre.
+            const float reachX=std::max(std::abs(low[0]),std::abs(high[0]));
+            const float reachY=std::max(std::abs(low[1]),std::abs(high[1]));
+            // A long body bridges unless the hole takes all of it, to its far
+            // corner; an upright one drops through by its narrow side.
+            const bool longBodied=std::max(sizeX,sizeY)>=std::min(sizeX,sizeY)*longBody;
+            const float physical=longBodied ? std::hypot(reachX,reachY) : (sizeX<=sizeY ? reachX : reachY);
+            if(std::isfinite(physical)) radius=std::max(radius,physical);
         }
         return radius+3.f;
     }

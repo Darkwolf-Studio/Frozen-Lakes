@@ -150,8 +150,8 @@ namespace {
         footer(edit);
     }
     void __stdcall dangerPage() {
-        menu.text("How readily the ice gives way under weight: yours, your horse's and every other actor's.",nullptr);
-        menu.text("Shock still cracks the ice. Fire and strikes can still break it. A horse carries its rider's weight too.",nullptr);
+        menu.text("How readily the ice gives way under weight: yours and every other actor's.",nullptr);
+        menu.text("Shock still cracks the ice. Fire and strikes can still break it. A horse or a bear is longer than any hole and never breaks it.",nullptr);
         bool edit=menu.slider("Ice danger",&controls.danger,0,300,"%.0f%%",0);
         // A typed value is held to the slider's range, as the INI is.
         controls.danger=std::isfinite(controls.danger) ? std::clamp(controls.danger,0.f,300.f) : 100.f;
