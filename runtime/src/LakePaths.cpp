@@ -121,8 +121,9 @@ namespace {
     // The navmesh object each was last brought in line as, with the ice it was
     // planned for (0 for a put-back) and whether it was in the ring: a sync
     // skips one where all three are the same, so a cell crossing or a retry
-    // plans only what changed.
-    struct Planned { const RE::NavMesh* mesh{}; std::uint64_t generation{}; bool inside{}; };
+    // plans only what changed. The object is held, so its address cannot be
+    // given to a later copy while it is named here.
+    struct Planned { Count mesh; std::uint64_t generation{}; bool inside{}; };
     std::unordered_map<RE::FormID,Planned> planned;
     std::uint64_t planning{};
     // One round brings every loaded navmesh in line once; a round cut short by
@@ -146,6 +147,10 @@ namespace {
     // Navmeshes whose cell lost them in a swap the array could not take back;
     // left as they are until the cells load again.
     std::unordered_set<RE::FormID> stuck;
+    // Navmeshes whose cell once kept both them and a copy that still carried a
+    // raise: the copy took the form ID and is planned again; a second time, the
+    // navmesh is stuck.
+    std::unordered_set<RE::FormID> handedOver;
     // An original the cell let go of while the info map still names it: held
     // here, as the info map's pointer is not counted, until the info map
     // names another navmesh.
@@ -180,7 +185,9 @@ namespace {
     // The object each loaded navmesh was at the last listing: one the engine
     // swapped since (an obstacle, a door) may no longer meet its neighbours'
     // links, and while anything is raised the listing is looked at this often.
-    std::unordered_map<RE::FormID,const RE::NavMesh*> seenObject;
+    // Held until the next listing, so a later copy cannot take its address and
+    // pass for it.
+    std::unordered_map<RE::FormID,Count> seenObject;
     constexpr auto watchEvery=std::chrono::seconds(2);
     std::chrono::steady_clock::time_point watchAt{};
 
@@ -189,7 +196,7 @@ namespace {
     std::unordered_map<RE::FormID,Count> loaded;
     // The border edges of each loaded navmesh, gathered when first asked for in
     // a sync and again for one that was swapped.
-    struct Border { RE::FormID mesh{}; std::array<Corner,2> edge; };
+    struct Border { RE::FormID mesh{}; std::array<Corner,2> edge; bool linked{}; RE::FormID to{}; };
     std::vector<Border> borders;
     // Navmeshes linked to one whose heights just changed: each is looked at
     // again, as a link closed for a step may open now, or the other way round.
@@ -285,10 +292,13 @@ namespace {
         }
     }
     void addBorders(RE::FormID id,const RE::NavMesh* mesh) {
-        forEachBorder(mesh,[&](auto,auto,bool,RE::FormID,const std::array<Corner,2>& edge){ borders.push_back({id,edge}); });
+        forEachBorder(mesh,[&](auto,auto,bool linked,RE::FormID to,const std::array<Corner,2>& edge){ borders.push_back({id,edge,linked,to}); });
     }
     // The border of a navmesh with the edges of others beside it, as they stand
-    // now; `neighbours` gets the navmeshes they are of.
+    // now; `neighbours` gets the navmeshes they are of. A neighbour is any
+    // navmesh with an edge beside one of these, whichever way its own link
+    // leads: where three meet, the game names one far navmesh per link, so a
+    // navmesh may link here while this one's link there leads to the third.
     std::vector<Link> linksOf(RE::FormID id,const RE::NavMesh* mesh,std::unordered_set<RE::FormID>* neighbours=nullptr) {
         if(borders.empty()) for(const auto& [other,held]:loaded) addBorders(other,static_cast<const RE::NavMesh*>(held.get()));
         std::vector<Link> out;
@@ -298,13 +308,14 @@ namespace {
             const auto [lowY,highY]=std::minmax(edge[0].y,edge[1].y);
             for(const auto& behind:borders) {
                 const auto& [c,d]=behind.edge;
-                // A link meets only the navmesh it leads to: a bridge's border
-                // above it at the same place is no side of it.
-                if(behind.mesh==id || (linked && behind.mesh!=to) || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
+                if(behind.mesh==id || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
                    std::max(c.y,d.y)<lowY-besideReach || std::min(c.y,d.y)>highY+besideReach) continue;
                 if(!stepBetween(edge[0],edge[1],c,d)) continue;
+                if(neighbours && (!linked || behind.mesh==to || !behind.linked || behind.to==id)) neighbours->insert(behind.mesh);
+                // A link meets only the navmesh it leads to: a bridge's border
+                // above it at the same place is no side of it.
+                if(linked && behind.mesh!=to) continue;
                 link.others.push_back(behind.edge);
-                if(neighbours) neighbours->insert(behind.mesh);
             }
             if(linked || !link.others.empty()) out.push_back(std::move(link));
         });
@@ -336,13 +347,14 @@ namespace {
             return true;
         }
         if(const auto no=refused.find(id); surface && !record && no!=refused.end() && no->second==mesh) return true;
-        const Planned now{mesh,surface ? planning : std::uint64_t{},surface!=nullptr};
-        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh==now.mesh &&
-           last->second.generation==now.generation && last->second.inside==now.inside) return true;
+        const std::uint64_t generation=surface ? planning : std::uint64_t{};
+        const bool inside=surface!=nullptr;
+        if(const auto last=planned.find(id); last!=planned.end() && last->second.mesh.get()==static_cast<RE::BSNavmesh*>(mesh) &&
+           last->second.generation==generation && last->second.inside==inside) return true;
         // Whatever stops the change below, a navmesh that carries a raise of
         // ours is tried again until it is in line with the ice.
         const auto again=[&]{ planned.erase(id); if(record) tally.restoreFailed=true; return false; };
-        const auto done=[&](const RE::NavMesh* live){ planned.insert_or_assign(id,Planned{live,now.generation,now.inside}); return true; };
+        const auto done=[&](RE::NavMesh* live){ planned.insert_or_assign(id,Planned{Count{live},generation,inside}); return true; };
         Original o;
         if(!original(mesh,record,o)) { warnOnce(id,"a triangle of it names a corner it does not have"); return record ? again() : done(mesh); }
         // A raised navmesh whose Water triangles are all cut away for now is
@@ -401,12 +413,8 @@ namespace {
         bool meshIn=replaced && inCell(cell,mesh);
         bool copyIn=replaced && inCell(cell,copy);
         const bool placed=copyIn && !meshIn;
-        if(placed) {
-            takeFormID(mesh,0);
-            takeFormID(copy,id);
-            copy->SetFile(mesh->GetFile(-1));
-            info->navMesh=copy;
-        } else if(replaced) {
+        bool handOver=placed;
+        if(replaced && !placed) {
             // The replace adds the copy, then removes the original (18975
             // +0x8B, +0xAD). Whichever half did not land is taken back, so the
             // cell holds the original alone, as before.
@@ -417,18 +425,22 @@ namespace {
             meshIn=inCell(cell,mesh);
             copyIn=inCell(cell,copy);
             // Both are left in the cell and the copy cannot be taken out. A
-            // put-back then gives the form ID and the info map to the copy, which
-            // carries the bed as it should be, so no path is found over a hole.
-            if(meshIn && copyIn && record) {
-                takeFormID(mesh,0);
-                takeFormID(copy,id);
-                copy->SetFile(mesh->GetFile(-1));
-                info->navMesh=copy;
-            }
+            // navmesh carrying a raise then gives the form ID and the info map
+            // to the copy, which is made for the ice as it is now, so no path
+            // is found over a hole the raise did not know.
+            handOver=meshIn && copyIn && record;
             // A cell that could not take its original back has lost it, while
             // the info map still names it: it is held here so it is not freed
             // under the info map.
             if(!meshIn) stranded.push_back(Count{mesh});
+        }
+        // Outside the cell's lock, as the engine's own swap gives the form ID
+        // only after the replace has let it go.
+        if(handOver) {
+            takeFormID(mesh,0);
+            takeFormID(copy,id);
+            copy->SetFile(mesh->GetFile(-1));
+            info->navMesh=copy;
         }
         lock->UnlockForWrite();
         if(batch) tally.batch=true;
@@ -451,16 +463,29 @@ namespace {
                 errorOnce(id,"its cell did not take the copy alone; the swap was taken back and is tried again");
                 return again();
             }
-            if(meshIn) {
-                // Another try would only add another copy to the cell.
+            if(!meshIn) {
                 stuck.insert(id);
-                errorOnce(id,record ? "its cell kept both the raised navmesh and the put-back copy; the copy now carries its form ID, and both stay until the cells load again"
-                                    : "its cell kept both it and the copy, and the copy could not be taken out; it is left until the cells load again");
+                errorOnce(id,"its cell lost it in a swap and could not take it back; it is left until the cells load again");
                 return true;
             }
-            stuck.insert(id);
-            errorOnce(id,"its cell lost it in a swap and could not take it back; it is left until the cells load again");
-            return true;
+            if(!handOver) {
+                // Another try would only add another copy to the cell.
+                stuck.insert(id);
+                errorOnce(id,"its cell kept both it and the copy, and the copy could not be taken out; it is left until the cells load again");
+                return true;
+            }
+            // A put-back is done with the hand-over. A copy that still carries a
+            // raise must follow the ice as it changes, so it is planned again
+            // like any other; only a second time the cell keeps both is it left,
+            // as each try leaves one more navmesh in the cell.
+            if(!p.count || !handedOver.insert(id).second) {
+                remember(id,cell->GetFormID(),o,p);
+                stuck.insert(id);
+                errorOnce(id,p.count ? "its cell kept both the raised navmesh and the copy a second time; the copy carries its form ID and the ice as it was then, and both stay until the cells load again"
+                                     : "its cell kept both the raised navmesh and the put-back copy; the copy now carries its form ID, and both stay until the cells load again");
+                return true;
+            }
+            errorOnce(id,"its cell kept both the raised navmesh and the copy; the copy now carries its form ID and the ice as it is now");
         }
         remember(id,cell->GetFormID(),o,p);
         if(surface || !loaded.empty()) loaded.insert_or_assign(id,made);
@@ -598,25 +623,28 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         bool any=false;
         for(const auto& e:list) {
             if(!e.id) continue;
-            const auto* now=static_cast<const RE::NavMesh*>(e.mesh.get());
+            const auto* now=e.mesh.get();
             const auto last=seenObject.find(e.id);
             const auto ours=planned.find(e.id);
-            if(last!=seenObject.end() && last->second!=now && (ours==planned.end() || ours->second.mesh!=now)) {
+            if(last!=seenObject.end() && last->second.get()!=now && (ours==planned.end() || ours->second.mesh.get()!=now)) {
                 std::unordered_set<RE::FormID> neighbours;
-                linksOf(e.id,now,&neighbours);
+                linksOf(e.id,static_cast<const RE::NavMesh*>(now),&neighbours);
                 for(const auto other:neighbours) { planned.erase(other); round.visited.erase(other); any=true; }
             }
-            seenObject.insert_or_assign(e.id,now);
+            seenObject.insert_or_assign(e.id,e.mesh);
         }
         return any;
     };
     // The watch alone opens no round: it only looks for engine swaps, and one
-    // found makes the next update a retry that is due, as new news.
+    // found makes a retry, as new news. The tries already counted and their
+    // backoff stand: swaps elsewhere in the loaded grid come every few seconds
+    // in a town, and must not make a navmesh that cannot be swapped cost every
+    // update again.
     if(!due && !moved && !iceSettled) {
         const bool swapped=noteSwaps(listAll());
         loaded.clear();
         borders.clear();
-        if(swapped) { retry=true; retries=0; retryAt=started; }
+        if(swapped) { retry=true; retryAt=std::max(retryAt,started); }
         return;
     }
     if(iceSettled) lastGeneration=iceGeneration;
@@ -711,6 +739,7 @@ void restoreAll([[maybe_unused]] const char* why,[[maybe_unused]] bool close) {
     warned.clear();
     refused.clear();
     stuck.clear();
+    handedOver.clear();
     planned.clear();
     farSide.clear();
     visitedIn.clear();
