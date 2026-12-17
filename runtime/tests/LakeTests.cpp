@@ -233,8 +233,8 @@ int main() {
     DamageMap states;
     states[{1,0}].until=40.;
     states[{0,0}].until=10.;
-    RefrozenMap reopened=two;
-    const auto dropped=dropReopened(reopened,states,30.);
-    if(dropped.size()!=1 || dropped[0].at!=20. || reopened.contains({1,0}) || !reopened.contains({0,0})) return 71;
+    RefrozenMap broken=two;
+    const auto letGo=dropReopened(broken,states,30.);
+    if(letGo.size()!=1 || letGo[0].at!=20. || broken.contains({1,0}) || !broken.contains({0,0})) return 71;
     return 0;
 }
