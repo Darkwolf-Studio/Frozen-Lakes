@@ -90,8 +90,16 @@ namespace Lake
         return Refrozen{at,float((tile.x+cx)*spacing),float((tile.y+cy)*spacing),
                         float(std::sqrt(std::abs(area)/pi)*spacing)};
     }
-    inline void pruneRefrozen(RefrozenMap& refrozen,double hour) {
-        std::erase_if(refrozen,[&](const auto& row){ return !(hour-row.second.at<refrozenHours) || row.second.at>hour; });
+    // Lets go of the records two days old or more (or from a later hour than
+    // now); returns them, so the pieces they reached are marked again.
+    inline std::vector<Refrozen> pruneRefrozen(RefrozenMap& refrozen,double hour) {
+        std::vector<Refrozen> gone;
+        std::erase_if(refrozen,[&](const auto& row) {
+            if(hour-row.second.at<refrozenHours && row.second.at<=hour) return false;
+            gone.push_back(row.second);
+            return true;
+        });
+        return gone;
     }
     // How far from its centre a renderer may draw a refrozen hole's young ice:
     // the ragged rim reaches 1.2 radii, its edge and the front's noise a little more.

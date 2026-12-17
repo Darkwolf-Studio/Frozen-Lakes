@@ -521,8 +521,9 @@ namespace
     // is let go (caller holds damageMutex). Returns the records made or let go
     // now: the pieces they reach are marked again.
     std::vector<Refrozen> noteRefrozen(RE::FormID id,World& w,double when) {
-        pruneRefrozen(w.refrozen,when);
-        std::vector<Refrozen> made=dropReopened(w.refrozen,w.damage,when);
+        std::vector<Refrozen> made=pruneRefrozen(w.refrozen,when);
+        const auto reopened=dropReopened(w.refrozen,w.damage,when);
+        made.insert(made.end(),reopened.begin(),reopened.end());
         for(const auto& [tile,d]:w.damage) {
             if(!(d.until>0) || d.until>when || !(when-d.until<refrozenHours)) continue;
             if(const auto known=w.refrozen.find(tile); known!=w.refrozen.end() && known->second.at==d.until) continue;

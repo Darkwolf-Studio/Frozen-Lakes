@@ -209,7 +209,8 @@ int main() {
     if(refrozenDisc({{0,0},{1,0}},{0,0},1.) || refrozenDisc(third,{0,0},NAN) ||
        refrozenDisc({{0,0},{1,0},{2,0}},{0,0},1.)) return 65;
     RefrozenMap young{{{0,0},{10.,0,0,1}},{{1,0},{40.,0,0,1}},{{2,0},{70.,0,0,1}}};
-    pruneRefrozen(young,59.);
+    const auto aged=pruneRefrozen(young,59.);
+    if(aged.size()!=2) return 73;
     if(young.contains({0,0}) || !young.contains({1,0}) || young.contains({2,0})) return 66;
     // A hole near its tile's edge reaches the tile beside it; a coarse sheet
     // over it carries it too; of two the one that closed last wins.
