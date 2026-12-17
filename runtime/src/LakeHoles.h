@@ -14,6 +14,26 @@ struct Rim {
 };
 inline std::unordered_map<int,Rim> shapes;
 inline std::unordered_set<const RE::TESBoundObject*> bases;
+// The widest clearance a hole opened under weight offers an actor's sole, in
+// world units: an actor wider than this can never fall through. Weight opens
+// only the plain rims (style 0, no merged neighbours), so only those count.
+inline float widest=-std::numeric_limits<float>::infinity();
+inline float widestOf() {
+    const auto same=[](const std::vector<Lake::PlanarPoint>& a,const std::vector<Lake::PlanarPoint>& b) {
+        return std::ranges::equal(a,b,[](const auto& p,const auto& q){ return p.x==q.x && p.y==q.y; });
+    };
+    float best=-std::numeric_limits<float>::infinity();
+    std::vector<const std::vector<Lake::PlanarPoint>*> seen;
+    for(const auto& [key,rim]:shapes) {
+        const int mask=key%16, style=key/16/9%2;
+        if(style!=0 || mask!=0) continue;
+        // Bank rows repeat the open-water contours; each is bounded once.
+        if(std::ranges::any_of(seen,[&](const auto* other){ return same(*other,rim.aperture); })) continue;
+        seen.push_back(&rim.aperture);
+        best=std::max(best,Lake::clearanceBound(rim.aperture));
+    }
+    return best;
+}
 inline int key(int edge,int style,int bin,int mask) { return (((edge+1)*2+style)*9+bin)*16+mask; }
 inline size_t load(RE::TESDataHandler* data) {
     shapes.clear(); bases.clear();
@@ -35,6 +55,7 @@ inline size_t load(RE::TESDataHandler* data) {
         bases.insert(rim.base);
         shapes.emplace(key(edge,style,bin,mask),std::move(rim));
     }
+    widest=widestOf();
     return shapes.size();
 }
 inline const Rim* get(int edge,int style,int bin,int mask) {
@@ -57,18 +78,8 @@ inline MeltSite siteAt(const lake_edges::Edge* bank,int style,Lake::Tile t,float
     }
     return best;
 }
-// The widest clearance any hole offers an actor's sole, in world units, over
-// every rim: an actor wider than this can never fall through. Worked out once
-// the rims are read.
-inline float widestClearance() {
-    static float widest=-std::numeric_limits<float>::infinity();
-    static std::size_t counted=0;
-    if(counted==shapes.size()) return widest;
-    widest=-std::numeric_limits<float>::infinity();
-    for(const auto& [key,rim]:shapes) widest=std::max(widest,Lake::clearanceBound(rim.aperture));
-    counted=shapes.size();
-    return widest;
-}
+// Worked out once, when the rims are read.
+inline float widestClearance() { return widest; }
 inline MeltSite meltSite(const lake_edges::Edge* bank,Lake::Tile t,float x,float y) {
     return siteAt(bank,1,t,x,y);
 }
