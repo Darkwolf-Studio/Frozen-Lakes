@@ -544,34 +544,47 @@ namespace
                          currentWorld,p.first.x,p.first.y,ref->GetFormID());
         }
     }
-    // A hole whose time ran out is about to leave the damage map: keep when
-    // and where it froze over (caller holds damageMutex).
-    void noteRefrozen(RE::FormID id,World& w,double when) {
+    // A hole that has closed: keep when and where it froze over, from the
+    // moment it closes (its damage entry may stay on while its stress fades),
+    // never for one that closed two days ago or more (caller holds
+    // damageMutex). Returns the records made now.
+    std::vector<Refrozen> noteRefrozen(RE::FormID id,World& w,double when) {
         pruneRefrozen(w.refrozen,when);
+        std::vector<Refrozen> made;
         for(const auto& [tile,d]:w.damage) {
-            if(!(d.until>0) || d.until>when || residual(d,when)>0.f) continue;
+            if(!(d.until>0) || d.until>when || !(when-d.until<refrozenHours)) continue;
+            if(const auto known=w.refrozen.find(tile); known!=w.refrozen.end() && known->second.at==d.until) continue;
             const auto* rim=lake_holes::select(id,w.frozen,w.damage,tile,d.until-1e-4);
             if(!rim) continue;
-            if(auto disc=refrozenDisc(rim->aperture,tile,d.until)) w.refrozen[tile]=*disc;
+            if(auto disc=refrozenDisc(rim->aperture,tile,d.until)) { w.refrozen[tile]=*disc; made.push_back(*disc); }
         }
+        return made;
     }
-    // A plain fine tile over a hole that froze over carries the young ice
-    // for a renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's
-    // root, {game hour it closed, centre x, centre y, radius}.
+    // A piece the young ice of a refrozen hole reaches carries it for a
+    // renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's root,
+    // {game hour it closed, centre x, centre y, radius}; a coarse sheet too,
+    // and where two reach one piece, the one that closed last.
     void markNewIce(Patch p,const Active& a,RE::NiAVObject* root) {
         static const RE::BSFixedString name{"FrozenLakesNewIce"};
         if(!root) return;
         if(root->HasExtraData(name)) root->RemoveExtraData(name);
-        if(p.size!=1 || a.rim || !worlds.contains(currentWorld)) return;
+        if(a.rim || !worlds.contains(currentWorld)) return;
         std::optional<Refrozen> young;
         {
             std::scoped_lock guard(damageMutex);
-            auto& w=worlds.at(currentWorld);
-            if(const auto it=w.refrozen.find(p.first); it!=w.refrozen.end()) young=it->second;
+            young=youngest(worlds.at(currentWorld).refrozen,p,hour());
         }
         if(!young) return;
         if(auto* extra=RE::NiFloatsExtraData::Create(name,{float(young->at),young->x,young->y,young->radius}))
             root->AddExtraData(extra);
+    }
+    // A record made while pieces it reaches are already live marks them now.
+    void markLive(const std::vector<Refrozen>& made) {
+        if(made.empty()) return;
+        for(auto& [p,a]:live) {
+            if(std::ranges::none_of(made,[&](const Refrozen& r){ return reaches(p,r); })) continue;
+            if(auto ref=placed(a)) markNewIce(p,a,ref->Get3D());
+        }
     }
     bool commitPressure(Patch p,const Underfoot& hit);
     void checkPending() {
@@ -1767,12 +1780,14 @@ namespace
             bool restart=dirty || t!=previous || nextPatch>=wanted.size();
             double when=hour();
             DamageMap snapshot;
+            std::vector<Refrozen> refrozeNow;
             {
                 std::scoped_lock guard(damageMutex);
-                noteRefrozen(id,w,when);
+                refrozeNow=noteRefrozen(id,w,when);
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
+            markLive(refrozeNow);
             wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());

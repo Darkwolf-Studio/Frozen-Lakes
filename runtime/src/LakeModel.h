@@ -92,6 +92,24 @@ namespace Lake
     inline void pruneRefrozen(RefrozenMap& refrozen,double hour) {
         std::erase_if(refrozen,[&](const auto& row){ return !(hour-row.second.at<refrozenHours) || row.second.at>hour; });
     }
+    // How far from its centre a renderer may draw a refrozen hole's young ice:
+    // the ragged rim reaches 1.2 radii, its edge and the front's noise a little more.
+    inline float newIceReach(const Refrozen& r) { return r.radius*1.2f+30.f; }
+    // Whether a patch's square of ice comes within that reach of the hole.
+    inline bool reaches(Patch p,const Refrozen& r) {
+        const float lowX=(p.first.x-.5f)*spacing, highX=(p.first.x+p.size-.5f)*spacing;
+        const float lowY=(p.first.y-.5f)*spacing, highY=(p.first.y+p.size-.5f)*spacing;
+        const float dx=std::max({lowX-r.x,0.f,r.x-highX}), dy=std::max({lowY-r.y,0.f,r.y-highY});
+        return dx*dx+dy*dy<=newIceReach(r)*newIceReach(r);
+    }
+    // The young ice a patch carries: of the holes that closed under two days
+    // ago and whose young ice reaches it, the one that closed last.
+    inline std::optional<Refrozen> youngest(const RefrozenMap& refrozen,Patch p,double hour) {
+        std::optional<Refrozen> best;
+        for(const auto& [tile,r]:refrozen)
+            if(r.at<=hour && hour-r.at<refrozenHours && reaches(p,r) && (!best || r.at>best->at)) best=r;
+        return best;
+    }
     inline bool insideContour(const std::vector<PlanarPoint>& polygon,float x,float y) {
         if(polygon.size()<3) return false;
         bool inside=false;

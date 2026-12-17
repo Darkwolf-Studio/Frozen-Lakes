@@ -211,5 +211,13 @@ int main() {
     RefrozenMap young{{{0,0},{10.,0,0,1}},{{1,0},{40.,0,0,1}},{{2,0},{70.,0,0,1}}};
     pruneRefrozen(young,59.);
     if(young.contains({0,0}) || !young.contains({1,0}) || young.contains({2,0})) return 66;
+    // A hole near its tile's edge reaches the tile beside it; a coarse sheet
+    // over it carries it too; of two the one that closed last wins.
+    const Refrozen nearEdge{10.,150.f,0.f,80.f};
+    if(!reaches({{0,0},1},nearEdge) || !reaches({{1,0},1},nearEdge) || reaches({{2,0},1},nearEdge) ||
+       !reaches({{0,0},4},nearEdge)) return 67;
+    RefrozenMap two{{{0,0},{10.,150.f,0.f,80.f}},{{1,0},{20.,330.f,0.f,80.f}}};
+    const auto pick=youngest(two,{{1,0},1},30.);
+    if(!pick || pick->at!=20. || youngest(two,{{1,0},1},70.) || youngest(two,{{9,9},1},30.)) return 68;
     return 0;
 }
