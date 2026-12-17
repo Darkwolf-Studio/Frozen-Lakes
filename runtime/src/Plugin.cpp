@@ -1007,8 +1007,9 @@ namespace
     void keepOccupiedOpen(RE::TESWorldSpace* world,World& w) {
         auto* processes=RE::ProcessLists::GetSingleton();
         if(!processes) return;
-        // How far under the water line a swimmer's feet hang at most.
-        constexpr float surfaceReach=200.f;
+        // How far under the water line a swimmer's feet hang at most: a giant
+        // in a hole swims 190 under it (game of 2026-12-16).
+        constexpr float surfaceReach=280.f;
         struct InWater { Tile tile; RE::NiPoint3 at; };
         std::vector<InWater> occupied;
         processes->ForEachHighActor([&](RE::Actor* actor) {
@@ -1071,6 +1072,9 @@ namespace
             if(!actor || actor->IsDisabled() || actor->IsDeleted() || actor->IsDead() || !actor->Get3D() ||
                !actor->GetCharController() || actor->IsFlying() || actor->IsInRagdollState() || actor->IsGhost() ||
                actor->IsSummoned() || actor->IsCommandedActor()) continue;
+            // A creature wider than any hole the ice can open (a mammoth)
+            // could never fall through, so the ice bears it.
+            if(soleClearance(actor)>lake_holes::widestClearance()) continue;
             const auto id=actor->GetFormID();
             onIce.insert(id);
             const auto pos=actor->GetPosition();

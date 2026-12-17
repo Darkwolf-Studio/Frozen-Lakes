@@ -53,7 +53,8 @@ with the optional SKSE Menu Framework.
 
 NPCs, horses and creatures load the ice as you do, and a horse carries its rider's
 gear. DangerPercent under [Ice], or the Ice danger page of the menu, sets how readily
-the ice gives way under weight: 0 never, 100 as before, up to 300.
+the ice gives way under weight: 0 never, 100 as before, up to 300. A creature wider
+than the ice's holes, such as a mammoth, never falls through.
 
 Using other mods
 
