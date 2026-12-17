@@ -515,35 +515,6 @@ namespace
         destroy(a->second,replacement);
         live.erase(a);
     }
-    void promote(Patch p,const Active& a,const Owner& ref) {
-        if(live.contains(p)) removePatch(p,true);
-        ++streamStats.mounted;
-        live[p]=a;
-        auto& leaves=live.at(p).leaves;
-        lake_draws::forEachLeaf(ref->Get3D(),[&](auto* shape){leaves.emplace_back(shape);});
-        byRef[a.id]=p;
-        if(a.rim) {
-            // Do not leave the collision of an old coarse sheet across the
-            // opening after its replacement rim has actually loaded.
-            std::vector<Patch> old;
-            for(const auto& [other,ref]:live) if(other.size>1 && covers(other,p.first)) old.push_back(other);
-            for(auto patch:old) removePatch(patch,true);
-        }
-        {
-            std::optional<CrackPoint> mark;
-            if(a.cracked) {
-                std::scoped_lock guard(damageMutex);
-                mark=crackMark(worlds.at(currentWorld).damage,p.first);
-            }
-            distant_ice::map_surface(ref->Get3D(),p,mark);
-        }
-        markNewIce(p,a,ref->Get3D());
-        if (!loggedCollision) {
-            loggedCollision=true;
-            spdlog::info("Walkable ice active in world {:08X}, tile ({}, {}), reference {:08X}, with loaded 3D and collision",
-                         currentWorld,p.first.x,p.first.y,ref->GetFormID());
-        }
-    }
     // A hole that has closed: keep when and where it froze over, from the
     // moment it closes (its damage entry may stay on while its stress fades),
     // never for one that closed two days ago or more (caller holds
@@ -584,6 +555,35 @@ namespace
         for(auto& [p,a]:live) {
             if(std::ranges::none_of(made,[&](const Refrozen& r){ return reaches(p,r); })) continue;
             if(auto ref=placed(a)) markNewIce(p,a,ref->Get3D());
+        }
+    }
+    void promote(Patch p,const Active& a,const Owner& ref) {
+        if(live.contains(p)) removePatch(p,true);
+        ++streamStats.mounted;
+        live[p]=a;
+        auto& leaves=live.at(p).leaves;
+        lake_draws::forEachLeaf(ref->Get3D(),[&](auto* shape){leaves.emplace_back(shape);});
+        byRef[a.id]=p;
+        if(a.rim) {
+            // Do not leave the collision of an old coarse sheet across the
+            // opening after its replacement rim has actually loaded.
+            std::vector<Patch> old;
+            for(const auto& [other,ref]:live) if(other.size>1 && covers(other,p.first)) old.push_back(other);
+            for(auto patch:old) removePatch(patch,true);
+        }
+        {
+            std::optional<CrackPoint> mark;
+            if(a.cracked) {
+                std::scoped_lock guard(damageMutex);
+                mark=crackMark(worlds.at(currentWorld).damage,p.first);
+            }
+            distant_ice::map_surface(ref->Get3D(),p,mark);
+        }
+        markNewIce(p,a,ref->Get3D());
+        if (!loggedCollision) {
+            loggedCollision=true;
+            spdlog::info("Walkable ice active in world {:08X}, tile ({}, {}), reference {:08X}, with loaded 3D and collision",
+                         currentWorld,p.first.x,p.first.y,ref->GetFormID());
         }
     }
     bool commitPressure(Patch p,const Underfoot& hit);
