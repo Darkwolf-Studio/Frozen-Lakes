@@ -141,7 +141,7 @@ namespace
     };
     StreamBudget streamed;
     Tile previous{};
-    bool dirty=true, airborne=false, rescueOnEntry=true, loggedCollision=false;
+    bool dirty=true, rescueOnEntry=true, loggedCollision=false;
     // One walker's crossing: its pressure tracker and the height of a jump or
     // fall it is in. The player has one; every other actor standing on the ice
     // gets its own while it stays near (walkers, by form ID).
@@ -527,7 +527,7 @@ namespace
         }
         pending.clear(); retry.clear(); waitingForCell.clear(); desired.clear();
         live.clear(); byRef.clear(); inspected.clear(); wanted.clear(); visualHandoff.clear(); recent.clear(); flameHeat={}; splitPatches.clear(); frontSplits.clear(); crowdSplits.clear();
-        currentWorld=0; lastScannedCell=0; dirty=true; airborne=false; rescueOnEntry=true; loggedCollision=false;
+        currentWorld=0; lastScannedCell=0; dirty=true; rescueOnEntry=true; loggedCollision=false;
     }
     void removePatch(Patch p,bool replacement=false) {
         auto a=live.find(p);
@@ -574,7 +574,7 @@ namespace
             if(candidate.underfoot && !lake_pressure::mayBreak(lake_settings::snapshot().danger)) {
                 // The danger was set to 0 while the broken tile loaded.
                 ++streamStats.cancelled;
-                destroy(candidate.ref);
+                cancel(candidate);
                 it=pending.erase(it);
                 continue;
             }
@@ -1007,21 +1007,41 @@ namespace
     void keepOccupiedOpen(RE::TESWorldSpace* world,World& w) {
         auto* processes=RE::ProcessLists::GetSingleton();
         if(!processes) return;
-        std::vector<Tile> occupied;
+        // How far under the water line a swimmer's feet hang at most.
+        constexpr float surfaceReach=200.f;
+        struct InWater { Tile tile; RE::NiPoint3 at; };
+        std::vector<InWater> occupied;
         processes->ForEachHighActor([&](RE::Actor* actor) {
             if(!actor || actor->IsPlayerRef() || actor->GetWorldspace()!=world || actor->IsDisabled() || actor->IsDeleted() ||
                actor->IsDead() || !actor->Get3D()) return ForEachResult::kContinue;
             if(!actor->IsSwimming() && !actor->GetActorRuntimeData().boolBits.all(RE::Actor::BOOL_BITS::kInWater))
                 return ForEachResult::kContinue;
+            // A creature living under water (it swims and cannot walk) passes
+            // under the ice whether a hole is there or not.
+            using Flag=RE::RACE_DATA::Flag;
+            const auto* race=actor->GetRace();
+            if(race && race->data.flags.any(Flag::kSwims) && !race->data.flags.any(Flag::kWalks)) return ForEachResult::kContinue;
             const auto pos=actor->GetPosition();
             const Tile tile{axis(pos.x),axis(pos.y)};
-            if(w.frozen.contains(tile)) occupied.push_back(tile);
+            if(w.frozen.contains(tile)) occupied.push_back({tile,pos});
             return ForEachResult::kContinue;
         });
         if(occupied.empty()) return;
+        const auto id=world->GetFormID();
         std::scoped_lock guard(damageMutex);
         const auto when=hour();
-        for(const auto tile:occupied) if(holdOpen(w.damage,tile,when)) dirty=true;
+        for(const auto& [tile,at]:occupied) {
+            // Only someone up in the hole holds it, as the player does: on the
+            // lake side of the bank, inside the rim the hole last had (its time
+            // can be over after a wait), and at the surface, not on the bed.
+            const auto d=w.damage.find(tile);
+            if(d==w.damage.end() || !(d->second.until>0)) continue;
+            const auto* bank=lake_edges::find(id,tile);
+            const auto* rim=lake_holes::select(id,w.frozen,w.damage,tile,std::min(when,d->second.until-1e-4));
+            if((bank && !bank->covers(tile,at.x,at.y)) || !rim || !rim->inside(tile,at.x,at.y) ||
+               at.z<w.frozen.at(tile)-surfaceReach) continue;
+            if(holdOpen(w.damage,tile,when)) dirty=true;
+        }
     }
     // Every other actor on the ice bears down on it as the player does: its
     // worn and held gear, its race's own weight, and a mount its rider's gear
@@ -1898,7 +1918,8 @@ namespace
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
-            wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,crowdSplits.empty() ? splitPatches : crowdSplits.with(splitPatches),frontSplits,desired);
+            if(crowdSplits.empty()) wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
+            else wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,crowdSplits.with(splitPatches),frontSplits,desired);
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());
             std::erase_if(pending,[&](const auto& item) {

@@ -51,6 +51,10 @@ or Skyrim's calendar otherwise. For year-round ice, close the game and set
 Mode=AlwaysFrozen under [Seasons]. Adjust brightness, tint and timing in the INI or
 with the optional SKSE Menu Framework.
 
+NPCs, horses and creatures load the ice as you do, and a horse carries its rider's
+gear. DangerPercent under [Ice], or the Ice danger page of the menu, sets how readily
+the ice gives way under weight: 0 never, 100 as before, up to 300.
+
 Using other mods
 
 Seasons/FrozenLakes_SNOW.ini keeps Seasons of Skyrim from applying a second
