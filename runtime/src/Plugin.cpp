@@ -68,6 +68,7 @@ namespace
         std::unordered_set<Tile,TileHash> lakeCells;
         DamageMap damage;
         Origins waterRefs;
+        RefrozenMap refrozen;
     };
     // Temporary references may share a form ID. Use the engine's
     // generation-bearing handle for a single placement, never for saves.
@@ -514,6 +515,55 @@ namespace
         destroy(a->second,replacement);
         live.erase(a);
     }
+    // A hole that has closed: keep when and where it froze over, from the
+    // moment it closes (its damage entry may stay on while its stress fades),
+    // never for one that closed two days ago or more; one broken open again
+    // is let go (caller holds damageMutex). Returns the records made or let go
+    // now: the pieces they reach are marked again.
+    std::vector<Refrozen> noteRefrozen(RE::FormID id,World& w,double when) {
+        std::vector<Refrozen> made=pruneRefrozen(w.refrozen,when);
+        const auto reopened=dropReopened(w.refrozen,w.damage,when);
+        made.insert(made.end(),reopened.begin(),reopened.end());
+        for(const auto& [tile,d]:w.damage) {
+            if(!(d.until>0) || d.until>when || !(when-d.until<refrozenHours)) continue;
+            if(const auto known=w.refrozen.find(tile); known!=w.refrozen.end() && known->second.at==d.until) continue;
+            const auto* rim=lake_holes::select(id,w.frozen,w.damage,tile,d.until-1e-4);
+            if(!rim) continue;
+            if(auto disc=refrozenDisc(rim->aperture,tile,d.until)) { w.refrozen[tile]=*disc; made.push_back(*disc); }
+        }
+        return made;
+    }
+    // A piece the young ice of a refrozen hole reaches carries it for a
+    // renderer: NiFloatsExtraData "FrozenLakesNewIce" on the piece's root,
+    // four floats a hole, {game hour it closed, centre x, centre y, radius},
+    // up to maxNewIce holes (a renderer draws the first few still young): its
+    // own tiles' first, then the ones that closed
+    // last. A coarse sheet carries them too.
+    void markNewIce(Patch p,const Active& a,RE::NiAVObject* root) {
+        static const RE::BSFixedString name{"FrozenLakesNewIce"};
+        if(!root) return;
+        if(root->HasExtraData(name)) root->RemoveExtraData(name);
+        if(a.rim || !worlds.contains(currentWorld)) return;
+        std::vector<Refrozen> young;
+        {
+            std::scoped_lock guard(damageMutex);
+            young=youngIce(worlds.at(currentWorld).refrozen,p,hour());
+        }
+        if(young.empty()) return;
+        std::vector<float> floats;
+        floats.reserve(young.size()*4);
+        for(const auto& r:young) floats.insert(floats.end(),{float(r.at),r.x,r.y,r.radius});
+        if(auto* extra=RE::NiFloatsExtraData::Create(name,floats))
+            root->AddExtraData(extra);
+    }
+    // A record made or let go while pieces it reaches are live marks them now.
+    void markLive(const std::vector<Refrozen>& made) {
+        if(made.empty()) return;
+        for(auto& [p,a]:live) {
+            if(std::ranges::none_of(made,[&](const Refrozen& r){ return reaches(p,r); })) continue;
+            if(auto ref=placed(a)) markNewIce(p,a,ref->Get3D());
+        }
+    }
     void promote(Patch p,const Active& a,const Owner& ref) {
         if(live.contains(p)) removePatch(p,true);
         ++streamStats.mounted;
@@ -536,6 +586,7 @@ namespace
             }
             distant_ice::map_surface(ref->Get3D(),p,mark);
         }
+        markNewIce(p,a,ref->Get3D());
         if (!loggedCollision) {
             loggedCollision=true;
             spdlog::info("Walkable ice active in world {:08X}, tile ({}, {}), reference {:08X}, with loaded 3D and collision",
@@ -1736,11 +1787,14 @@ namespace
             bool restart=dirty || t!=previous || nextPatch>=wanted.size();
             double when=hour();
             DamageMap snapshot;
+            std::vector<Refrozen> refrozeNow;
             {
                 std::scoped_lock guard(damageMutex);
+                refrozeNow=noteRefrozen(id,w,when);
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
+            markLive(refrozeNow);
             wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());
@@ -1875,7 +1929,7 @@ namespace
     }
     void revert(SKSE::SerializationInterface*) {
         std::scoped_lock guard(damageMutex);
-        for(auto& [id,w]:worlds) w.damage.clear();
+        for(auto& [id,w]:worlds) { w.damage.clear(); w.refrozen.clear(); }
         for(auto& [number,b]:basins) { b.thermal={}; b.visible.reset(); b.applied=false; }
         sampledHour=-1; lastLocalBasin=0; legacyExterior=false;
     }
