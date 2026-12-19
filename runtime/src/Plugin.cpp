@@ -1943,7 +1943,7 @@ namespace
             }
 #ifdef FROZEN_LAKES_ICE_SHADER
             // Open Shaders draws this ice itself (its Frozen Water feature); it and Community Shaders replace the game shaders the ice is drawn with
-            if(!GetModuleHandleW(L"CommunityShaders.dll")) Ice::Install();
+            if(!GetModuleHandleW(L"CommunityShaders.dll")) Ice::Install(Ice::Host::kFrozenLakes);
             else spdlog::info("Community Shaders or Open Shaders is loaded; the ice shader of Frozen Lakes stands down.");
 #endif
             loadMap();

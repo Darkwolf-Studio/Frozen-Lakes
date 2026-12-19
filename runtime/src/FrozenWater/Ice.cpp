@@ -10,7 +10,7 @@
 
 namespace
 {
-    // Must match IcePiece.hlsl, IceShore.hlsl and FrozenWater/WaterIce.hlsli
+    // Must match IceWater.hlsl and FrozenWater/WaterIce.hlsli
     constexpr UINT kFirstTextureSlot = 80;
     constexpr UINT kSamplerSlot = 15;
     constexpr UINT kFieldSlot = 9;
@@ -59,9 +59,11 @@ namespace
     IceMap gMap;
     Field gField{};
     Frame gFrame{};
+    std::vector<std::pair<const RE::BSGeometry*, WaterKind>> gOddWaters;
 
     ID3D11Device* gDevice = nullptr;
     ID3D11DeviceContext* gContext = nullptr;
+    std::array<ID3D11PixelShader*, 4> gShaders{};
     std::array<ID3D11PixelShader*, 2> gPieceShaders{};
     std::array<ID3D11PixelShader*, 2> gShoreShaders{};
     std::array<ID3D11ShaderResourceView*, 5> gFields{};
@@ -70,6 +72,7 @@ namespace
     std::uint32_t gStateSize = 0;
     ID3D11SamplerState* gSampler = nullptr;
     ID3D11Buffer* gFieldBuffer = nullptr;
+    ID3D11Buffer* gOddBuffer = nullptr;
     ID3D11Buffer* gFrameBuffer = nullptr;
     ID3D11Buffer* gPieceBuffer = nullptr;
     ID3D11Buffer* gShoreBuffer = nullptr;
@@ -81,7 +84,11 @@ namespace
     bool gReady = false;
     bool gStateChanged = true;
     bool gInterior = false;
+    std::uint32_t gTechnique = 0;
+    const RE::BSRenderPass* gPass = nullptr;
+    WaterTechnique::Variant gVariant;
     std::uint64_t gLastFrame = 0;
+    std::uint32_t gSeenTechniques = 0;
     std::uint32_t gLightingDescriptor = 0;
     const RE::BSRenderPass* gPiecePass = nullptr;
     bool gPieceSpecular = false;
@@ -103,6 +110,7 @@ namespace
     float gShoreLow = 0.0f;
     float gShoreHigh = 0.0f;
     bool gShoreActive = false;
+    bool gDrawWater = true;
     std::unordered_map<std::int64_t, std::uint64_t> gPieceCells;  // the cells a Frozen Lakes piece was last drawn in, and when
 
     std::int64_t CellKey(std::int32_t a_x, std::int32_t a_y)
@@ -226,6 +234,26 @@ namespace
         if (!gSettings.followClimate)
             return inside && !texels[static_cast<std::size_t>(y) * size + x].kind.freezes ? IceMap::Texel{} : SliderState();
         return inside ? texels[static_cast<std::size_t>(y) * size + x] : IceMap::Texel{};
+    }
+
+    // The loaded water shapes the map does not cover: never freezing, small, or of another kind than their cell
+    void FindOddWaters()
+    {
+        gOddWaters.clear();
+        auto* waterSystem = RE::TESWaterSystem::GetSingleton();
+        if (!waterSystem)
+            return;
+        const RE::BSSpinLockGuard guard(waterSystem->lock);
+        for (const auto& water : waterSystem->waterObjects) {
+            if (!water || !water->shape)
+                continue;
+            const auto kind = gKinds.find(water->waterType);
+            if (kind == gKinds.end())
+                continue;
+            const auto& middle = water->shape->worldBound.center;
+            if (!kind->second.freezes || kind->second.puddle || kind->second != CellState(middle.x, middle.y).kind)
+                gOddWaters.emplace_back(water->shape.get(), kind->second);
+        }
     }
 
     // False when the device refused a new texture: the one before stays bound and the upload is tried again at the next frame
@@ -357,9 +385,9 @@ namespace
                 const auto [ice, floes, kind, current] = CellState((static_cast<float>(cellX) + 0.5f) * kCellSize, (static_cast<float>(cellY) + 0.5f) * kCellSize);
                 const float climb = std::lerp(climbThin, climbThick, std::clamp(ice.thickness / fullThickness, 0.0f, 1.0f));
                 const std::size_t i = static_cast<std::size_t>(y * 5 + x);
-                // A bank is snowed only in a cell where Frozen Lakes' ice was drawn lately: it decides which lakes are frozen
+                // Inside Frozen Lakes a bank is snowed only in a cell where its ice was drawn lately: it decides which lakes are frozen
                 const auto seen = gPieceCells.find(CellKey(cellX, cellY));
-                const bool lakeIce = seen != gPieceCells.end() && now - seen->second < 10000;
+                const bool lakeIce = gDrawWater || (seen != gPieceCells.end() && now - seen->second < 10000);
                 const float cover = lakeIce ? std::clamp(ice.cover * 4.0f, 0.0f, 1.0f) : 0.0f;
                 gShore.cells[i] = { cover, ice.snow / kSnowRange, ice.wet, climb * (1.0f - 0.6f * ice.wet) };
                 const auto height = gMap.WaterHeight(cellX, cellY);
@@ -391,6 +419,7 @@ namespace
         gStateChanged |= gSettings.followClimate && mapChanged;
         const bool snowReady = GroundSnowView() != nullptr;
         gStateChanged |= snowReady != (gField.groundSnowKind != 0);
+        FindOddWaters();
         UpdateLight();
         UpdateShore();
         if (!std::exchange(gStateChanged, false))
@@ -549,6 +578,30 @@ namespace
         gContext->DrawIndexed(indices, 0, 0);
     }
 
+    void DrawIce(const RE::BSRenderPass* a_pass)
+    {
+        // Never freezing water shows no ice; a water of another kind than its cell has its own
+        const auto odd = std::ranges::find(gOddWaters, a_pass->geometry, &std::pair<const RE::BSGeometry*, WaterKind>::first);
+        const bool isOdd = odd != gOddWaters.end();
+        ID3D11Buffer* field = gFieldBuffer;
+        // Water whose field could not be sent keeps the game's own look this frame
+        if (!gFieldUploaded)
+            return;
+        if (isOdd) {
+            Field own = gField;
+            own.current = odd->second.current;
+            own.marsh = odd->second.marsh;
+            own.hasShore = !odd->second.puddle;
+            if (!UpdateBuffer(gOddBuffer, &own, sizeof(own)))
+                return;
+            field = gOddBuffer;
+        }
+        gFrame.inputs = gVariant.inputs;
+        if (!UploadFrame())
+            return;
+        Redraw(a_pass, gShaders[static_cast<std::size_t>(gVariant.shader)], field, isOdd && !odd->second.freezes ? nullptr : gStateView, gBlend, false);
+    }
+
     // A Frozen Lakes piece, told by its diffuse texture: one of the two ice textures Frozen Lakes ships, clear or cracked
     enum class Piece : std::uint8_t
     {
@@ -658,6 +711,50 @@ namespace
         if (gFieldUploaded && UploadFrame())
             Redraw(a_pass, gShoreShaders[gShoreSpecular ? 1 : 0], gFieldBuffer, gStateView, gBlend, false);
     }
+
+    struct SetupTechnique
+    {
+        static bool thunk(RE::BSShader* a_shader, std::uint32_t a_technique)
+        {
+            const bool result = func(a_shader, a_technique);
+            gTechnique = WaterTechnique::Descriptor(a_technique);
+            if (gReady) {
+                UpdateFrame();
+                // The first few techniques in the log tell that the game's numbering is the one WaterTechnique.h reads
+                if (gSeenTechniques < 24 && ++gSeenTechniques)
+                    SKSE::log::info("water technique {:08X}, descriptor {:08X}: our shader {}", a_technique, gTechnique, WaterTechnique::Of(gTechnique).shader);
+            }
+            return result;
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct SetupGeometry
+    {
+        static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
+        {
+            func(a_shader, a_pass, a_flags);
+            gPass = nullptr;
+            if (!gReady || !gDrawWater || !a_pass || gField.active <= 0.0f)
+                return;
+            gVariant = WaterTechnique::Of(gTechnique);
+            if (gVariant.shader >= 0)
+                gPass = a_pass;
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct RestoreGeometry
+    {
+        static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
+        {
+            if (gPass && gPass == a_pass)
+                DrawIce(a_pass);
+            gPass = nullptr;
+            func(a_shader, a_pass, a_flags);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
 
     struct LightingSetupTechnique
     {
@@ -970,8 +1067,11 @@ namespace
     bool CreateResources()
     {
         const std::filesystem::path folder = std::filesystem::current_path() / "Data" / "SKSE" / "Plugins" / "FrozenWater";
+        constexpr std::array<const char*, 4> shaders{ "IceWater.cso", "IceWater Tex3.cso", "IceWater Tex34.cso", "IceWater Lod.cso" };
         constexpr std::array<const char*, 5> fields{ "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds" };
         bool ok = true;
+        for (std::size_t i = 0; i < shaders.size(); ++i)
+            ok &= (gShaders[i] = LoadShader(folder / shaders[i])) != nullptr;
         ok &= (gPieceShaders[0] = LoadShader(folder / "IcePiece.cso")) != nullptr;
         ok &= (gPieceShaders[1] = LoadShader(folder / "IcePiece Spec.cso")) != nullptr;
         ok &= (gShoreShaders[0] = LoadShader(folder / "IceShore.cso")) != nullptr;
@@ -996,9 +1096,9 @@ namespace
             const D3D11_BUFFER_DESC desc{ .ByteWidth = a_size, .Usage = D3D11_USAGE_DYNAMIC, .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE, .MiscFlags = 0, .StructureByteStride = 0 };
             return SUCCEEDED(gDevice->CreateBuffer(&desc, nullptr, a_out));
         };
-        ok &= buffer(sizeof(Field), &gFieldBuffer) && buffer(sizeof(Frame), &gFrameBuffer) && buffer(5 * 16, &gPieceBuffer) && buffer(sizeof(Shore), &gShoreBuffer);
+        ok &= buffer(sizeof(Field), &gFieldBuffer) && buffer(sizeof(Field), &gOddBuffer) && buffer(sizeof(Frame), &gFrameBuffer) && buffer(5 * 16, &gPieceBuffer) && buffer(sizeof(Shore), &gShoreBuffer);
 
-        // The collar blends into the colour target only: the game's other targets keep what its own draw wrote
+        // The water and the collar blend into the colour target only: the game's other targets keep what its own draw wrote
         D3D11_BLEND_DESC blend{};
         blend.IndependentBlendEnable = TRUE;
         blend.RenderTarget[0] = { TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
@@ -1031,8 +1131,9 @@ void Ice::SetTint(float a_red, float a_green, float a_blue)
     gTint[2].store(a_blue, std::memory_order_relaxed);
 }
 
-void Ice::Install()
+void Ice::Install(Host a_host)
 {
+    gDrawWater = a_host == Host::kStandalone;
     const auto d3d = GetModuleHandleW(L"d3d11.dll");
     gEnb = d3d && GetProcAddress(d3d, "ENBGetSDKVersion");
     if (gEnb)
@@ -1055,11 +1156,15 @@ void Ice::Install()
     const IceMap::Texel open{};
     static_cast<void>(UploadStates({ &open, 1 }, 1));
 
+    REL::Relocation<std::uintptr_t> water{ RE::VTABLE_BSWaterShader[0] };
+    SetupTechnique::func = water.write_vfunc(0x2, SetupTechnique::thunk);
+    SetupGeometry::func = water.write_vfunc(0x6, SetupGeometry::thunk);
+    RestoreGeometry::func = water.write_vfunc(0x7, RestoreGeometry::thunk);
     REL::Relocation<std::uintptr_t> lighting{ RE::VTABLE_BSLightingShader[0] };
     LightingSetupTechnique::func = lighting.write_vfunc(0x2, LightingSetupTechnique::thunk);
     LightingSetupGeometry::func = lighting.write_vfunc(0x6, LightingSetupGeometry::thunk);
     LightingRestoreGeometry::func = lighting.write_vfunc(0x7, LightingRestoreGeometry::thunk);
     InstallHold();
     gReady = true;
-    SKSE::log::info("the ice is drawn on Frozen Lakes' pieces");
+    SKSE::log::info("the ice is drawn {}", gDrawWater ? "over the game's water" : "on Frozen Lakes' pieces only");
 }
