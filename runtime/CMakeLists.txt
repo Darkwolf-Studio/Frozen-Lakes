@@ -21,8 +21,11 @@ if(LAKES_NATIVE)
   add_library(FrozenLakes SHARED src/Plugin.cpp src/LakeMills.cpp src/DistantIce.cpp src/LakeSettings.cpp src/LakeAppearance.cpp src/LakeGear.cpp)
   target_link_libraries(FrozenLakes PRIVATE CommonLibSSE::CommonLibSSE spdlog::spdlog)
   if(NOT FROZEN_LAKES_VR_ONLY)
-    # The ice's data: each water's kind, the cells' water read off the plugin files, and the ice the climate gives each cell
-    target_sources(FrozenLakes PRIVATE src/FrozenWater/IceMap.cpp src/FrozenWater/CellWaters.cpp)
+    # The lake pieces drawn as one sheet of ice on Vanilla and ENB (shaders and textures in Data/SKSE/Plugins/FrozenWater), and the data
+    # it draws from: each water's kind, the cells' water read off the plugin files, and the ice the climate gives each cell
+    target_sources(FrozenLakes PRIVATE src/FrozenWater/Ice.cpp src/FrozenWater/IceMap.cpp src/FrozenWater/CellWaters.cpp src/FrozenWater/Dds.cpp)
+    target_compile_definitions(FrozenLakes PRIVATE FROZEN_LAKES_ICE_SHADER)
+    target_link_libraries(FrozenLakes PRIVATE d3d11)
   endif()
   target_compile_definitions(FrozenLakes PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(FrozenLakes PRIVATE /permissive- /utf-8 /EHsc /bigobj)

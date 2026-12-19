@@ -15,6 +15,14 @@ DOCS = "Docs/Frozen Lakes"
 VERSION = "1.0.6"
 RUNTIME_VERSION = "1.0.5"
 DEFAULTS = "runtime/Data/SKSE/Plugins/FrozenLakes.ini"
+ICE_DATA = "runtime/Data/SKSE/Plugins"
+ICE_SHADER_DATA = "SKSE/Plugins/FrozenWater/"
+# The ice shader loads every one of these at data load and stays off if any is missing
+ICE_FILES = ("IcePiece.cso", "IcePiece Spec.cso", "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds")
+# Bytes per 4 x 4 block of the compressed formats the shader's loader reads, and per texel of the plain ones (DXGI numbers): exactly the
+# formats Dds::SizeOf in runtime/src/FrozenWater/Dds.cpp knows, so a field the runtime would refuse never ships
+DDS_BLOCK = {71: 8, 80: 8, 77: 16, 83: 16, 84: 16, 98: 16}
+DDS_TEXEL = {28: 4, 10: 8, 11: 8, 13: 8}
 SOURCE_ARCHIVE = f"Frozen-Lakes-{VERSION}-Source.zip"
 VR_ARCHIVE = f"Frozen-Lakes-{VERSION}-VR-Patch.zip"
 UPSTREAM_NOTICES = (
@@ -79,7 +87,12 @@ def verify(z, items):
 
 def verify_game_data(z):
     for name in z.namelist():
-        if name.endswith((".nif", ".dds")):
+        if name.startswith(ICE_SHADER_DATA) and name.endswith(".dds"):
+            # The ice shader's own fields: DX10 textures of several formats, read by its own loader
+            with z.open(name) as asset:
+                data = asset.read()
+            verify_ice_texture(name, data)
+        elif name.endswith((".nif", ".dds")):
             with z.open(name) as asset:
                 verify_game_asset_header(name, asset.read(148))
     esp = z.read("FrozenLakes.esp")
@@ -128,6 +141,27 @@ def verify_game_data(z):
     if (cursor != len(esp) or not expected or entries[:1] != ["[Blacklist]"]
             or len(entries) != len(expected) + 1 or set(entries[1:]) != expected):
         raise ValueError("Seasons exclusions must cover the lake and hot spring statics")
+
+
+def verify_ice_texture(name, data):
+    """A DX10 texture of a format the shader reads, holding every mip its header names."""
+    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
+        raise ValueError(f"{name}: expected a DX10 texture")
+    height, width = struct.unpack_from("<II", data, 12)
+    if not 0 < width <= 16384 or not 0 < height <= 16384:
+        raise ValueError(f"{name}: {width} x {height} is not a texture size the ice shader reads")
+    mips = max(struct.unpack_from("<I", data, 28)[0], 1)
+    if mips > max(width, height).bit_length():
+        raise ValueError(f"{name}: {mips} mips, more than a {width} x {height} texture has")
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    if fmt not in DDS_BLOCK and fmt not in DDS_TEXEL:
+        raise ValueError(f"{name}: DXGI format {fmt} is not one the ice shader reads")
+    needed = 0
+    for mip in range(mips):
+        w, h = max(width >> mip, 1), max(height >> mip, 1)
+        needed += ((w + 3) // 4) * ((h + 3) // 4) * DDS_BLOCK[fmt] if fmt in DDS_BLOCK else w * h * DDS_TEXEL[fmt]
+    if len(data) - 148 < needed:
+        raise ValueError(f"{name}: {len(data) - 148} bytes of texture data, its {mips} mips need {needed}")
 
 
 def verify_game_asset_header(name, header):
@@ -238,8 +272,13 @@ def source_files(source):
             "MeleeMesh.h", "MeleeSweep.h", "Plugin.cpp", "SeasonalProviders.h", "StandaloneLakeLighting.h",
         ),
         "runtime/src/FrozenWater": (
-            "Base.h", "CellWaters.cpp", "CellWaters.h", "EspCells.h", "IceClimate.h", "IceMap.cpp", "IceMap.h", "Inflate.h", "WaterKind.h",
+            "Base.h", "CellWaters.cpp", "CellWaters.h", "Dds.cpp", "Dds.h", "EspCells.h", "Ice.cpp", "Ice.h", "IceClimate.h", "IceMap.cpp",
+            "IceMap.h", "Inflate.h", "WaterKind.h", "WaterTechnique.h",
         ),
+        "runtime/shaders": ("IcePiece.hlsl",),
+        "runtime/shaders/FrozenWater": ("Ice.hlsli", "LakeIce.hlsli", "WaterIce.hlsli"),
+        "runtime/Data/SKSE/Plugins": ("FrozenWater.ini",),
+        "runtime/Data/SKSE/Plugins/FrozenWater": ICE_FILES,
         "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IceDataTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
                           "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp"),
     }
@@ -286,6 +325,13 @@ def build(assets, dll, source, output, vr_dll=None):
         items = runtime_files(assets, source, Path(staging))
         items["SKSE/Plugins/FrozenLakes.dll"] = dll
         items["SKSE/Plugins/FrozenLakes.ini"] = defaults
+        # The ice shader: its compiled pixel shaders, its textures and its settings
+        for name in ICE_FILES:
+            path = source / ICE_DATA / "FrozenWater" / name
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing ice shader file {path}")
+            items[ICE_SHADER_DATA + name] = path
+        items["SKSE/Plugins/FrozenWater.ini"] = source / ICE_DATA / "FrozenWater.ini"
         guide, notices = write_player_docs(source, Path(staging))
         items[f"{DOCS}/Readme.txt"] = guide
         items[f"{DOCS}/Licenses.txt"] = notices
