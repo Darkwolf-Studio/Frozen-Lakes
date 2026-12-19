@@ -9,6 +9,8 @@ namespace WaterTechnique
     enum Input : std::uint32_t
     {
         kAlphaTest = 16,
-        kShadowMask = 64  // the game's shadow mask is bound at t14
+        kBehind = 32,  // a held piece, with the opaque scene and its depth behind it
+        kShadowMask = 64,  // the game's shadow mask is bound at t14
+        kPrepassDepth = 512  // the game's prepass depth is bound at t89
     };
 }

@@ -17,6 +17,7 @@ namespace
     constexpr UINT kFrameSlot = 13;
     constexpr UINT kPieceSlot = 10;
     constexpr UINT kViews = 7;
+    constexpr UINT kBoundViews = kViews + 3;  // and the scene behind a piece: its colour, its depth and the game's prepass depth, t87-t89
     constexpr std::size_t kMaxSpellIce = 24;
     constexpr float kThicknessRange = 1.28f;
     constexpr float kSnowRange = 0.5f;
@@ -85,6 +86,40 @@ namespace
     // ENB draws the sun's shadow itself and leaves its own data where the game's shadow mask stands: read there, it flecks the ice
     bool gEnb = false;
     bool gPieceSeen = false;
+    // Frozen Lakes' pieces sit out the depth pass and the opaque pass and are drawn just before the scene's blended decals: the opaque
+    // scene copied then holds the bed under them, which they show through their clear ice
+    enum class Phase : std::uint8_t
+    {
+        kNone,
+        kDepth,
+        kWorld
+    };
+    Phase gPhase = Phase::kNone;
+    struct HeldPass
+    {
+        RE::BSRenderPass* pass;
+        std::uint32_t technique;
+        bool alphaTest;
+        std::uint32_t flags;
+    };
+    std::vector<HeldPass> gHeld;
+    bool gReplaying = false;
+    // Set when a frame's world render ended with pieces still held (the decals' call not reached): from then on the pieces are drawn where the
+    // game draws them, so no later frame loses them
+    bool gHoldOff = false;
+    // The opaque scene and its depth as they stand when the held pieces are drawn: the bed under them
+    struct SceneCopy
+    {
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;
+        D3D11_TEXTURE2D_DESC refused{};  // the source the device would not copy: not tried again until the scene's size or format changes
+    };
+    SceneCopy gSceneCopy;
+    SceneCopy gDepthCopy;
+    bool gHaveBehind = false;
+    // The game's own copy of the depth prepass (the pieces left out of it): the land the main depth may lack, as under ENB, where the land
+    // writes its depth in the prepass only
+    ID3D11ShaderResourceView* gPrepassDepth = nullptr;
     std::array<std::atomic<float>, 3> gTint{ 1.0f, 1.0f, 1.0f };  // set on the host's thread
 
     std::filesystem::path SettingsFile()
@@ -348,7 +383,7 @@ namespace
         // A shader bound with class instances is disabled when put back without them
         std::array<ID3D11ClassInstance*, D3D11_SHADER_MAX_INTERFACES> instances{};
         UINT instanceCount = D3D11_SHADER_MAX_INTERFACES;
-        std::array<ID3D11ShaderResourceView*, kViews> views{};
+        std::array<ID3D11ShaderResourceView*, kBoundViews> views{};
         ID3D11SamplerState* sampler = nullptr;
         std::array<ID3D11Buffer*, 3> buffers{};  // b9, b10, b13
         ID3D11BlendState* blend = nullptr;
@@ -361,7 +396,7 @@ namespace
         {
             gContext->PSGetShader(&shader, instances.data(), &instanceCount);
             instanceCount = std::min<UINT>(instanceCount, D3D11_SHADER_MAX_INTERFACES);
-            gContext->PSGetShaderResources(kFirstTextureSlot, kViews, views.data());
+            gContext->PSGetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
             gContext->PSGetSamplers(kSamplerSlot, 1, &sampler);
             gContext->PSGetConstantBuffers(kFieldSlot, 1, &buffers[0]);
             gContext->PSGetConstantBuffers(kPieceSlot, 1, &buffers[1]);
@@ -373,7 +408,7 @@ namespace
         ~Bindings()
         {
             gContext->PSSetShader(shader, instanceCount ? instances.data() : nullptr, instanceCount);
-            gContext->PSSetShaderResources(kFirstTextureSlot, kViews, views.data());
+            gContext->PSSetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
             gContext->PSSetSamplers(kSamplerSlot, 1, &sampler);
             gContext->PSSetConstantBuffers(kFieldSlot, 1, &buffers[0]);
             gContext->PSSetConstantBuffers(kPieceSlot, 1, &buffers[1]);
@@ -396,11 +431,12 @@ namespace
     };
 
     // Our pixel shader and what it reads, over the slots the game's own shaders leave free
-    void BindIce(ID3D11PixelShader* a_shader, ID3D11Buffer* a_field, ID3D11ShaderResourceView* a_state)
+    void BindIce(ID3D11PixelShader* a_shader, ID3D11Buffer* a_field, ID3D11ShaderResourceView* a_state, bool a_behind)
     {
-        const std::array<ID3D11ShaderResourceView*, kViews> views{ gFields[0], gFields[1], gFields[2], gFields[3], a_state, gFields[4], GroundSnowView() };
+        const std::array<ID3D11ShaderResourceView*, kBoundViews> views{ gFields[0], gFields[1], gFields[2], gFields[3], a_state, gFields[4], GroundSnowView(),
+            a_behind ? gSceneCopy.view : nullptr, a_behind ? gDepthCopy.view : nullptr, a_behind ? gPrepassDepth : nullptr };
         gContext->PSSetShader(a_shader, nullptr, 0);
-        gContext->PSSetShaderResources(kFirstTextureSlot, kViews, views.data());
+        gContext->PSSetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
         gContext->PSSetSamplers(kSamplerSlot, 1, &gSampler);
         gContext->PSSetConstantBuffers(kFieldSlot, 1, &a_field);
         gContext->PSSetConstantBuffers(kPieceSlot, 1, &gPieceBuffer);
@@ -408,7 +444,7 @@ namespace
     }
 
     // The shape just drawn, drawn once more with the game's vertex shader and buffers still bound and our pixel shader
-    void Redraw(const RE::BSRenderPass* a_pass, ID3D11PixelShader* a_shader, ID3D11Buffer* a_field, ID3D11ShaderResourceView* a_state, ID3D11BlendState* a_blend)
+    void Redraw(const RE::BSRenderPass* a_pass, ID3D11PixelShader* a_shader, ID3D11Buffer* a_field, ID3D11ShaderResourceView* a_state, ID3D11BlendState* a_blend, bool a_behind)
     {
         auto* shape = a_pass->geometry ? a_pass->geometry->AsTriShape() : nullptr;
         // Redrawn whole from its first index, so never a shape the game draws in parts: a body's segments or distant land's cells
@@ -418,7 +454,7 @@ namespace
         if (!indices || !a_shader)
             return;
         const Bindings saved;
-        BindIce(a_shader, a_field, a_state);
+        BindIce(a_shader, a_field, a_state, a_behind);
         gContext->OMSetBlendState(a_blend, nullptr, 0xFFFFFFFF);
         gContext->OMSetDepthStencilState(TestOnly(saved.depth), saved.stencil);
         gContext->DrawIndexed(indices, 0, 0);
@@ -485,6 +521,10 @@ namespace
         }
     }
 
+    // A held piece's own draw runs our pixel shader in place of its mod's: one draw, and every target it does not write (ENB's own) keeps
+    // the lake bed's, so nothing of the tile's material is left under the ice. The game's own bindings come back at its RestoreGeometry.
+    std::optional<Bindings> gSwapped;
+
     bool PreparePiece(const RE::BSRenderPass* a_pass)
     {
         std::array<std::array<float, 4>, 5> data{};
@@ -502,14 +542,24 @@ namespace
         // Nor does one whose field or own data could not be sent
         if (blendDesc.RenderTarget[0].BlendEnable || !gFieldUploaded || !UpdateBuffer(gPieceBuffer, data.data(), sizeof(data)))
             return false;
-        gFrame.inputs = (gPieceAlphaTest ? WaterTechnique::kAlphaTest : 0) | (gPieceShadow ? WaterTechnique::kShadowMask : 0);
+        const bool behind = gReplaying && gHaveBehind;
+        gFrame.inputs = (gPieceAlphaTest ? WaterTechnique::kAlphaTest : 0) | (behind ? WaterTechnique::kBehind : 0) | (gPieceShadow ? WaterTechnique::kShadowMask : 0);
+        gFrame.inputs |= behind && gPrepassDepth ? WaterTechnique::kPrepassDepth : 0;
         return UploadFrame();
     }
 
     void DrawPiece(const RE::BSRenderPass* a_pass)
     {
         if (PreparePiece(a_pass))
-            Redraw(a_pass, gPieceShaders[gPieceSpecular ? 1 : 0], gFieldBuffer, gStateView, gOpaque);
+            Redraw(a_pass, gPieceShaders[gPieceSpecular ? 1 : 0], gFieldBuffer, gStateView, gOpaque, gReplaying && gHaveBehind);
+    }
+
+    void SwapPiece(const RE::BSRenderPass* a_pass)
+    {
+        if (!PreparePiece(a_pass))
+            return;
+        gSwapped.emplace();
+        BindIce(gPieceShaders[gPieceSpecular ? 1 : 0], gFieldBuffer, gStateView, gHaveBehind);
     }
 
     struct LightingSetupTechnique
@@ -545,8 +595,11 @@ namespace
             gPieceAlphaTest = (gLightingDescriptor & alphaTest) != 0;
             constexpr std::uint32_t shadowMask = 0x4000;
             gPieceShadow = !gEnb && (gLightingDescriptor & shadowMask) != 0;
-            // Drawn again over the game's own draw, at its RestoreGeometry
-            gPiecePass = a_pass;
+            // A held piece's own draw becomes ours; one the game draws in its pass is drawn again over it
+            if (gReplaying)
+                SwapPiece(a_pass);
+            else
+                gPiecePass = a_pass;
             if (!std::exchange(gPieceSeen, true))
                 SKSE::log::info("Frozen Lakes' ice is drawn as this ice (descriptor {:08X})", gLightingDescriptor);
         }
@@ -557,6 +610,7 @@ namespace
     {
         static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
         {
+            gSwapped.reset();
             if (gPiecePass && gPiecePass == a_pass)
                 DrawPiece(a_pass);
             gPiecePass = nullptr;
@@ -564,6 +618,227 @@ namespace
         }
         static inline REL::Relocation<decltype(thunk)> func;
     };
+
+    bool IsPiece(const RE::BSRenderPass* a_pass)
+    {
+        return a_pass->geometry && netimmerse_cast<RE::BSLightingShaderProperty*>(a_pass->shaderProperty) && PieceOf(a_pass) != Piece::None;
+    }
+
+    // Every pass the game's batches draw: a piece's is left out of the depth pass and held in the opaque pass
+    struct RenderPass
+    {
+        static void thunk(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_flags)
+        {
+            if (!gHoldOff && gPhase != Phase::kNone && a_pass && IsPiece(a_pass)) {
+                if (gPhase == Phase::kWorld)
+                    gHeld.push_back({ a_pass, a_technique, a_alphaTest, a_flags });
+                return;
+            }
+            func(a_pass, a_technique, a_alphaTest, a_flags);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    DXGI_FORMAT DepthTypeless(DXGI_FORMAT a_format)
+    {
+        switch (a_format) {
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return DXGI_FORMAT_R24G8_TYPELESS;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return DXGI_FORMAT_R32G8X24_TYPELESS;
+        case DXGI_FORMAT_D32_FLOAT:
+            return DXGI_FORMAT_R32_TYPELESS;
+        case DXGI_FORMAT_D16_UNORM:
+            return DXGI_FORMAT_R16_TYPELESS;
+        default:
+            return a_format;
+        }
+    }
+
+    DXGI_FORMAT DepthView(DXGI_FORMAT a_typeless)
+    {
+        switch (a_typeless) {
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_UNORM;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    // A copy of the target or depth bound now, made again only when its size or format changes
+    bool CopyOf(ID3D11View* a_bound, SceneCopy& a_copy, bool a_depth)
+    {
+        ID3D11Resource* resource = nullptr;
+        a_bound->GetResource(&resource);
+        ID3D11Texture2D* source = nullptr;
+        if (resource) {
+            resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source));
+            resource->Release();
+        }
+        if (!source)
+            return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        source->GetDesc(&desc);
+        desc.Format = a_depth ? DepthTypeless(desc.Format) : desc.Format;
+        D3D11_TEXTURE2D_DESC kept{};
+        if (a_copy.texture)
+            a_copy.texture->GetDesc(&kept);
+        const auto same = [](const D3D11_TEXTURE2D_DESC& a_one, const D3D11_TEXTURE2D_DESC& a_other) {
+            return a_one.Width == a_other.Width && a_one.Height == a_other.Height && a_one.Format == a_other.Format && a_one.MipLevels == a_other.MipLevels;
+        };
+        bool ok = desc.SampleDesc.Count == 1 && desc.ArraySize == 1;
+        if (ok && a_copy.refused.Width != 0 && same(a_copy.refused, desc)) {
+            source->Release();
+            return false;
+        }
+        if (ok && (!a_copy.texture || !same(kept, desc))) {
+            if (a_copy.view)
+                a_copy.view->Release();
+            if (a_copy.texture)
+                a_copy.texture->Release();
+            a_copy.texture = nullptr;
+            a_copy.view = nullptr;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = a_depth ? DepthView(desc.Format) : desc.Format;
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D = { 0, 1 };
+            ok = view.Format != DXGI_FORMAT_UNKNOWN && SUCCEEDED(gDevice->CreateTexture2D(&desc, nullptr, &a_copy.texture)) &&
+                 SUCCEEDED(gDevice->CreateShaderResourceView(a_copy.texture, &view, &a_copy.view));
+            a_copy.refused = ok ? D3D11_TEXTURE2D_DESC{} : desc;
+            if (!ok)
+                SKSE::log::warn("the scene behind the ice could not be copied ({} x {}, format {})", desc.Width, desc.Height, static_cast<int>(desc.Format));
+        }
+        if (ok && a_copy.view)
+            gContext->CopyResource(a_copy.texture, source);
+        source->Release();
+        return ok && a_copy.view;
+    }
+
+    void TakeBehind()
+    {
+        ID3D11RenderTargetView* target = nullptr;
+        ID3D11DepthStencilView* depth = nullptr;
+        gContext->OMGetRenderTargets(1, &target, &depth);
+        gHaveBehind = target && depth && CopyOf(target, gSceneCopy, false) && CopyOf(depth, gDepthCopy, true);
+        auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+        gPrepassDepth = renderer ? reinterpret_cast<ID3D11ShaderResourceView*>(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV) : nullptr;
+        if (target)
+            target->Release();
+        if (depth)
+            depth->Release();
+    }
+
+    void ReplayHeld()
+    {
+        gPhase = Phase::kNone;
+        if (gHeld.empty())
+            return;
+        TakeBehind();
+        static bool logged = false;
+        if (!std::exchange(logged, true))
+            SKSE::log::info("{} Frozen Lakes passes drawn before the decals, the bed {}", gHeld.size(), gHaveBehind ? "under them" : "not read");
+        auto& state = RE::BSGraphics::RendererShadowState::GetSingleton()->GetRuntimeData();
+        const auto depthMode = state.depthStencilDepthMode;
+        const auto blendMode = state.alphaBlendMode;
+        // Opaque as in the pass they left: their depth stands for what draws after them
+        state.depthStencilDepthMode = RE::BSGraphics::DepthStencilDepthMode::kTestWrite;
+        state.alphaBlendMode = 0;
+        state.stateUpdateFlags.set(RE::BSGraphics::DIRTY_DEPTH_MODE, RE::BSGraphics::DIRTY_ALPHA_BLEND);
+        gReplaying = true;
+        for (const auto& held : gHeld)
+            RenderPass::func(held.pass, held.technique, held.alphaTest, held.flags);
+        gReplaying = false;
+        gHeld.clear();
+        state.depthStencilDepthMode = depthMode;
+        state.alphaBlendMode = blendMode;
+        state.stateUpdateFlags.set(RE::BSGraphics::DIRTY_DEPTH_MODE, RE::BSGraphics::DIRTY_ALPHA_BLEND);
+    }
+
+    struct RenderDepth
+    {
+        static void thunk(bool a_first, bool a_second)
+        {
+            gPhase = Phase::kDepth;
+            func(a_first, a_second);
+            gPhase = Phase::kNone;
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct RenderWorld
+    {
+        static void thunk(bool a_first)
+        {
+            gHeld.clear();
+            gPhase = Phase::kWorld;
+            func(a_first);
+            // A held pass is only drawn inside the world's render, at the decals' call: once that render returns its batches may be reused, so
+            // a frame that never reached the call (none seen yet) loses its pieces for that frame rather than drawing a pass that may be gone, and
+            // the hold ends for good, the pieces drawn where the game draws them, with no bed under them
+            if (!gHeld.empty()) {
+                SKSE::log::warn("{} Frozen Lakes passes held and the decals' call not reached in the world's render: the pieces are drawn in the game's own pass from now on", gHeld.size());
+                gHoldOff = true;
+                gHeld.clear();
+            }
+            gPhase = Phase::kNone;
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    // The scene's blended decals, after its opaque pass: the held pieces are drawn just before them, so a decal lands on the ice
+    struct BlendedDecals
+    {
+        static void thunk(RE::BSShaderAccumulator* a_accumulator, std::uint32_t a_flags)
+        {
+            if (gPhase == Phase::kWorld)
+                ReplayHeld();
+            func(a_accumulator, a_flags);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    // The calls the pieces' wait goes through (call sites as Open Shaders hooks them); any not as expected leaves the pieces where the game
+    // draws them, opaque
+    void InstallHold()
+    {
+        const bool late = REL::Module::IsAtLeast(REL::Version(1, 7, 99, 0));
+        const std::uintptr_t main = REL::RelocationID(35560, 36559).address();
+        const std::uintptr_t depthCall = main + REL::Relocate<std::uintptr_t>(0x395, late ? 0x3B3 : 0x395);
+        const std::uintptr_t worldCall = main + REL::Relocate<std::uintptr_t>(0x831, late ? 0x85E : 0x841);
+        const std::uintptr_t passCall = REL::RelocationID(100852, 107642).address() + REL::Relocate<std::uintptr_t>(0x29E, 0x28F);
+        const std::uintptr_t decalsCall = REL::RelocationID(99938, 106583).address() + REL::Relocate<std::uintptr_t>(0x319, 0x308);
+        const auto isCall = [](std::uintptr_t a_at) { return *reinterpret_cast<const std::uint8_t*>(a_at) == 0xE8; };
+        const auto target = [](std::uintptr_t a_at) { return a_at + 5 + *reinterpret_cast<const std::int32_t*>(a_at + 1); };
+        const auto startsFunction = [&](std::uintptr_t a_at) {
+            DWORD64 imageBase = 0;
+            const auto* entry = RtlLookupFunctionEntry(target(a_at), &imageBase, nullptr);
+            return entry && imageBase + entry->BeginAddress == target(a_at);
+        };
+        // The depth and world calls go to the renderer's own Main::RenderDepth and Main::RenderWorld, whose ids are known; the pass and decal calls
+        // only to a function's start
+        if (!isCall(depthCall) || !isCall(worldCall) || !isCall(passCall) || !isCall(decalsCall) || !startsFunction(passCall) || !startsFunction(decalsCall) ||
+            target(depthCall) != REL::RelocationID(100421, 107139).address() || target(worldCall) != REL::RelocationID(100424, 107142).address()) {
+            SKSE::log::warn("the game's render calls are not where they were read: Frozen Lakes' ice is drawn without the lake bed under it");
+            return;
+        }
+        static SKSE::Trampoline trampoline{ "FrozenWater" };
+        trampoline.create(64);
+        RenderDepth::func = trampoline.write_call<5>(depthCall, RenderDepth::thunk);
+        RenderWorld::func = trampoline.write_call<5>(worldCall, RenderWorld::thunk);
+        RenderPass::func = trampoline.write_call<5>(passCall, RenderPass::thunk);
+        BlendedDecals::func = trampoline.write_call<5>(decalsCall, BlendedDecals::thunk);
+        SKSE::log::info("Frozen Lakes' ice is drawn over the lake bed under it");
+    }
 
     ID3D11PixelShader* LoadShader(const std::filesystem::path& a_path)
     {
@@ -663,6 +938,7 @@ void Ice::Install()
     LightingSetupTechnique::func = lighting.write_vfunc(0x2, LightingSetupTechnique::thunk);
     LightingSetupGeometry::func = lighting.write_vfunc(0x6, LightingSetupGeometry::thunk);
     LightingRestoreGeometry::func = lighting.write_vfunc(0x7, LightingRestoreGeometry::thunk);
+    InstallHold();
     gReady = true;
     SKSE::log::info("the ice is drawn on Frozen Lakes' pieces");
 }

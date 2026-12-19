@@ -5,6 +5,9 @@
 // Variants by the game vertex shader's outputs: TEXCOORD5 (the view vector) comes with SPEC (the descriptor's Specular, Rim or Ambient
 // Specular bit). The game's Lighting pixel shaders read the same signature (all 1,428 of technique 0 without skinning, model space
 // normals, projected UV or the world map).
+//
+// Drawn just before the scene's decals (InputBehind), a piece shows the bed through its clear ice: the opaque scene copied then holds the
+// bed where the piece stands, as the piece was left out of the depth pass and the opaque pass.
 
 cbuffer PerGeometry : register(b2)
 {
@@ -35,19 +38,26 @@ cbuffer FrozenWaterFrame : register(b13)
     float4 FrameSunDirection;  // towards the light that lights the land: the sun, or the moon at night
     float4 FrameSunLight;      // its colour, linear, matched to the game's gamma sum with the sky
     float4 FrameAmbient;       // the directional ambient's +Z, the same way
-    uint FrameInputs;  // 16: the game tests this piece's alpha; 64: the game's shadow mask is bound
+    uint FrameInputs;  // 16: the game tests this piece's alpha; 32: the scene behind is bound; 64: the game's shadow mask is bound
     float3 FrameTint;  // Frozen Lakes' own colour for its ice, gamma
     float4 FrameScreen;  // the viewport's corner in xy, one over its size in zw
     float4 FrameCamera;  // the place the game's positions are taken from, from the renderer
 }
 
 static const uint InputAlphaTest = 16;
+static const uint InputBehind = 32;
 static const uint InputShadowMask = 64;
+static const uint InputPrepassDepth = 512;
 
 SamplerState DiffuseSampler : register(s0);
 Texture2D<float4> DiffuseTex : register(t0);
 // The sun's shadow in x and the shadowed point lights' in the channels ShadowLightMaskSelect names, as the game's own pass reads it
 Texture2D<float4> ShadowMaskTex : register(t14);
+// The opaque scene and its depth, copied just before the held pieces are drawn
+Texture2D<float4> BehindTex : register(t87);
+Texture2D<float> BehindDepth : register(t88);
+// The game's copy of its depth prepass: the land, where the depth above lacks it (ENB)
+Texture2D<float> PrepassDepth : register(t89);
 
 // x 1 on a piece its mod draws as cracked, yz its middle; then up to four holes that froze over round it
 cbuffer FrozenWaterPiece : register(b10)
@@ -109,11 +119,42 @@ PS_OUTPUT main(PS_INPUT input)
 
     const float3 cameraRelative = input.WorldPosition.xyz;
     const float3 view = normalize(cameraRelative);
+    // The pixel's own depth read back through the frame's matrices, as the bed's is: under ENB the depth is drawn with another near plane than
+    // those matrices tell, so only the ratio of the two distances is true, and the piece's true distance is POSITION1's
+    const float2 clipXY = float2((input.Position.x - FrameScreen.x) * FrameScreen.z * 2.0 - 1.0, 1.0 - (input.Position.y - FrameScreen.y) * FrameScreen.w * 2.0);
+    const float4 here = mul(CameraViewProjInverse, float4(clipXY, input.Position.z, 1.0));
+    const float hereDistance = max(length(here.xyz / here.w), 1e-3);
     // The face's own normal from how its place changes across the pixel, turned to the eye: the view-space frame in TEXCOORD8-10 is what the
     // game's own vertex shader writes, and a shader standing in for it (ENB's) may not, so a top face would read as a wall at single pixels
     float3 worldNormal = normalize(cross(ddx(cameraRelative), ddy(cameraRelative)));
     worldNormal = dot(worldNormal, view) > 0.0 ? -worldNormal : worldNormal;
-    const FrozenWater::LakeIce ice = FrozenWater::GetLakeIce(cameraRelative, view, worldNormal, 0, FrozenWater::LakeBehindPath);
+    float behindPath = FrozenWater::LakeBehindPath;
+    float3 behind = 0.0;
+    [branch] if (FrameInputs & InputBehind)
+    {
+        const int3 pixel = int3(input.Position.xy, 0);
+        float depth = BehindDepth.Load(pixel);
+        [branch] if (FrameInputs & InputPrepassDepth)
+        {
+            const float prepass = PrepassDepth.Load(pixel);
+            depth = prepass > 0.0 ? min(depth, prepass) : depth;
+        }
+        const float4 bed = mul(CameraViewProjInverse, float4(clipXY, depth, 1.0));
+        const float beyond = length(cameraRelative) * (length(bed.xyz / bed.w) / hereDistance - 1.0);
+        // Nothing but the bed lies behind a piece's pixel in that copy; a nearer depth there is no bed to show
+        [branch] if (beyond > 0.0)
+        {
+            behindPath = beyond / FrozenWater::UnitsPerMetre;
+            // The bed seen through ice is never sharp to the pixel, and a lone bright texel there (a sparkle of the bed's own shading) would
+            // read as a fleck on the ice: a 3 x 3 box
+            [unroll] for (int y = -1; y <= 1; ++y)
+                [unroll] for (int x = -1; x <= 1; ++x)
+                    behind += BehindTex.Load(pixel + int3(x, y, 0)).rgb;
+            behind = ToLinear(behind / 9.0);
+            behind = lerp(dot(behind, float3(0.2126, 0.7152, 0.0722)), behind, 0.82);
+        }
+    }
+    const FrozenWater::LakeIce ice = FrozenWater::GetLakeIce(cameraRelative, view, worldNormal, 0, behindPath);
 
     // The light the game set for this very draw (ENB's changes to it included): the sun and the sky on what faces up, added in gamma by the
     // game, so taken linear here and matched to that sum
@@ -129,6 +170,9 @@ PS_OUTPUT main(PS_INPUT input)
     float4 shadowMask = 1.0;
     [branch] if (FrameInputs & InputShadowMask)
         shadowMask = ShadowMaskTex.Load(int3(input.Position.xy, 0));
+    // The game made its shadow mask at the bed, the pieces being out of its depth: true at the ice only where the bed lies close under it,
+    // so it fades out over a metre of water and the bed's own shading never lands on the ice
+    shadowMask = lerp(1.0, shadowMask, saturate(1.0 - behindPath));
 
     const float sunCos = saturate(dot(ice.normal, sunDirection));
     // The game's own point lights, as its Lighting pass falls them off: (1 - (d / r)^2) in gamma
@@ -156,6 +200,7 @@ PS_OUTPUT main(PS_INPUT input)
     const float lobe = alpha2 / (4.0 * 3.14159265 * denominator * denominator);
     const float fresnel = FrozenWater::Schlick(saturate(-dot(view, ice.normal)));
     color += (sun * 3.14159265 * min(lobe, 60.0) * sunCos * shadowMask.x * FrozenWater::Schlick(saturate(-dot(view, halfVector))) + sky * fresnel) * (1.0 - ice.snow);
+    color += behind * ice.through * tint * (1.0 - fresnel);
 
     PS_OUTPUT output;
     // Unclamped: the game's target is HDR and the land beside the ice goes over 1 in the sun too, so the snow keeps its relief there
