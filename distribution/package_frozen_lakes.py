@@ -237,7 +237,10 @@ def source_files(source):
             "LakeSeason.h", "LakeSettings.cpp", "LakeSettings.h", "LakeShock.h", "LakeUV.h", "LakeWater.h",
             "MeleeMesh.h", "MeleeSweep.h", "Plugin.cpp", "SeasonalProviders.h", "StandaloneLakeLighting.h",
         ),
-        "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
+        "runtime/src/FrozenWater": (
+            "Base.h", "CellWaters.cpp", "CellWaters.h", "EspCells.h", "IceClimate.h", "IceMap.cpp", "IceMap.h", "Inflate.h", "WaterKind.h",
+        ),
+        "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IceDataTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
                           "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp"),
     }
     for directory, names in modules.items():
