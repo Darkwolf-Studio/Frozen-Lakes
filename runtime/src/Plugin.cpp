@@ -24,6 +24,9 @@
 #include "LakePressure.h"
 #include "LakeShock.h"
 #include "LakeRuntime.h"
+#ifdef FROZEN_LAKES_ICE_SHADER
+#include "FrozenWater/Ice.h"
+#endif
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -1652,8 +1655,13 @@ namespace
             return;
         }
         // The optional settings overlay pauses simulation while the lake can still be drawn.
-        if (running && pc && pc->Get3D() && ui && !ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME))
+        if (running && pc && pc->Get3D() && ui && !ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) {
             lake_appearance::update();
+#ifdef FROZEN_LAKES_ICE_SHADER
+            { const auto tuning=lake_settings::snapshot();
+              Ice::SetTint(tuning.brightness*tuning.red,tuning.brightness*tuning.green,tuning.brightness*tuning.blue); }
+#endif
+        }
         if(!running || !tileBase || !pc || !ui || ui->GameIsPaused() ||
            ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || !pc->Get3D() || !pc->GetParentCell()) {
             pressure.reset();
@@ -1933,10 +1941,19 @@ namespace
                 spdlog::info("Another installed lake runtime owns ice in this session; Frozen Lakes is inactive.");
                 return;
             }
+#ifdef FROZEN_LAKES_ICE_SHADER
+            // Open Shaders draws this ice itself (its Frozen Water feature); it and Community Shaders replace the game shaders the ice is drawn with
+            if(!GetModuleHandleW(L"CommunityShaders.dll")) Ice::Install(Ice::Host::kFrozenLakes);
+            else spdlog::info("Community Shaders or Open Shaders is loaded; the ice shader of Frozen Lakes stands down.");
+#endif
             loadMap();
             if(!tileBase || worlds.empty()) return;
             lake_settings::init();
             lake_appearance::update();
+#ifdef FROZEN_LAKES_ICE_SHADER
+            { const auto tuning=lake_settings::snapshot();
+              Ice::SetTint(tuning.brightness*tuning.red,tuning.brightness*tuning.green,tuning.brightness*tuning.blue); }
+#endif
             lake_providers::init();
             ownsSurfaces=true;
             auto* s=SKSE::GetSerializationInterface();
