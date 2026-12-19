@@ -4,9 +4,11 @@
 
 #include "Dds.h"
 #include "IceMap.h"
+#include "SpellIce.h"
 #include "WaterTechnique.h"
 
 #include <fstream>
+#include <mutex>
 
 namespace
 {
@@ -38,7 +40,7 @@ namespace
         std::uint32_t hasShore{};
         std::uint32_t spellIceCount{};
         std::uint32_t pad[2]{};
-        std::array<std::array<float, 4>, kMaxSpellIce> spellIce{};  // middle and radius; WaterIce.hlsli's layout, none drawn here
+        std::array<std::array<float, 4>, kMaxSpellIce> spellIce{};  // middle and radius
     };
     static_assert(sizeof(Field) == 48 + kMaxSpellIce * 16);
 
@@ -60,6 +62,8 @@ namespace
     Field gField{};
     Frame gFrame{};
     std::vector<std::pair<const RE::BSGeometry*, WaterKind>> gOddWaters;
+    std::mutex gSpellIceLock;
+    std::vector<RE::ObjectRefHandle> gSpellIce;  // filled as hazards load, on whichever thread loads them
 
     ID3D11Device* gDevice = nullptr;
     ID3D11DeviceContext* gContext = nullptr;
@@ -256,6 +260,47 @@ namespace
         }
     }
 
+    bool UpdateSpellIce()
+    {
+        const std::scoped_lock lock(gSpellIceLock);
+        if (gSpellIce.empty())
+            return std::exchange(gField.spellIceCount, 0u) != 0;
+
+        struct Patch
+        {
+            RE::NiPointer<RE::NiAVObject> model;
+            std::array<float, 4> place;
+            float distance;
+        };
+        std::vector<Patch> patches;
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        const auto eye = player ? player->GetPosition() : RE::NiPoint3{};
+        std::erase_if(gSpellIce, [&](const RE::ObjectRefHandle& a_handle) {
+            const auto reference = a_handle.get();
+            auto* hazard = reference ? reference->As<RE::Hazard>() : nullptr;
+            if (!hazard || hazard->IsDeleted())
+                return true;
+            const RE::NiPointer<RE::NiAVObject> model(hazard->Get3D());
+            if (!model)
+                return false;
+            const auto& life = hazard->GetHazardRuntimeData();
+            const auto& middle = model->worldBound.center;
+            const float radius = model->worldBound.radius * SpellIce::GetWidth(life.age, life.lifetime);
+            patches.push_back({ model, { middle.x, middle.y, middle.z, radius }, std::hypot(middle.x - eye.x, middle.y - eye.y) - radius });
+            return false;
+        });
+        std::ranges::sort(patches, {}, &Patch::distance);
+        // Under water every water draws without ice, so the floes stay in sight there
+        auto* waterSystem = RE::TESWaterSystem::GetSingleton();
+        const bool iceDrawn = !(waterSystem && waterSystem->playerUnderwater);
+        for (std::size_t i = 0; i < patches.size(); ++i)
+            patches[i].model->SetAppCulled(iceDrawn && i < kMaxSpellIce && patches[i].place[3] > 0.0f);
+        gField.spellIceCount = static_cast<std::uint32_t>(std::min(patches.size(), kMaxSpellIce));
+        for (std::size_t i = 0; i < gField.spellIceCount; ++i)
+            gField.spellIce[i] = patches[i].place;
+        return true;
+    }
+
     // False when the device refused a new texture: the one before stays bound and the upload is tried again at the next frame
     bool UploadStates(std::span<const IceMap::Texel> a_states, std::uint32_t a_size)
     {
@@ -405,7 +450,7 @@ namespace
         gShoreActive = UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)) && gShoreActive;
     }
 
-    // Once a frame, at the first water drawn: the map and the light
+    // Once a frame, at the first water drawn: the map, the spell ice and the light
     void UpdateFrame()
     {
         const std::uint64_t now = GetTickCount64();
@@ -420,10 +465,14 @@ namespace
         const bool snowReady = GroundSnowView() != nullptr;
         gStateChanged |= snowReady != (gField.groundSnowKind != 0);
         FindOddWaters();
+        const bool spellIceChanged = UpdateSpellIce();
         UpdateLight();
         UpdateShore();
-        if (!std::exchange(gStateChanged, false))
+        if (!std::exchange(gStateChanged, false)) {
+            if (spellIceChanged)
+                UploadField();
             return;
+        }
 
         const bool mapped = gSettings.followClimate && !gMap.Texels().empty();
         const bool frozen = !gInterior && (mapped || !gSettings.followClimate);
@@ -580,7 +629,7 @@ namespace
 
     void DrawIce(const RE::BSRenderPass* a_pass)
     {
-        // Never freezing water shows no ice; a water of another kind than its cell has its own
+        // Never freezing water shows only a spell's ice; a water of another kind than its cell has its own
         const auto odd = std::ranges::find(gOddWaters, a_pass->geometry, &std::pair<const RE::BSGeometry*, WaterKind>::first);
         const bool isOdd = odd != gOddWaters.end();
         ID3D11Buffer* field = gFieldBuffer;
@@ -735,7 +784,7 @@ namespace
         {
             func(a_shader, a_pass, a_flags);
             gPass = nullptr;
-            if (!gReady || !gDrawWater || !a_pass || gField.active <= 0.0f)
+            if (!gReady || !gDrawWater || !a_pass || (gField.active <= 0.0f && gField.spellIceCount == 0))
                 return;
             gVariant = WaterTechnique::Of(gTechnique);
             if (gVariant.shader >= 0)
@@ -829,6 +878,23 @@ namespace
             gPiecePass = nullptr;
             gShorePass = nullptr;
             func(a_shader, a_pass, a_flags);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    struct HazardLoad3D
+    {
+        static RE::NiAVObject* thunk(RE::Hazard* a_hazard, bool a_background)
+        {
+            const auto* base = a_hazard ? a_hazard->GetBaseObject() : nullptr;
+            const auto* model = base ? base->As<RE::TESModel>() : nullptr;
+            if (model && model->GetModel() && SpellIce::IsIceFloe(model->GetModel())) {
+                const auto handle = a_hazard->GetHandle();
+                const std::scoped_lock lock(gSpellIceLock);
+                if (std::ranges::find(gSpellIce, handle) == gSpellIce.end())
+                    gSpellIce.push_back(handle);
+            }
+            return func(a_hazard, a_background);
         }
         static inline REL::Relocation<decltype(thunk)> func;
     };
@@ -1160,6 +1226,11 @@ void Ice::Install(Host a_host)
     SetupTechnique::func = water.write_vfunc(0x2, SetupTechnique::thunk);
     SetupGeometry::func = water.write_vfunc(0x6, SetupGeometry::thunk);
     RestoreGeometry::func = water.write_vfunc(0x7, RestoreGeometry::thunk);
+    // A frost spell's floes are hidden while the water's ice draws them: inside Frozen Lakes they stay the game's
+    if (gDrawWater) {
+        REL::Relocation<std::uintptr_t> hazard{ RE::VTABLE_Hazard[0] };
+        HazardLoad3D::func = hazard.write_vfunc(0x6A, HazardLoad3D::thunk);
+    }
     REL::Relocation<std::uintptr_t> lighting{ RE::VTABLE_BSLightingShader[0] };
     LightingSetupTechnique::func = lighting.write_vfunc(0x2, LightingSetupTechnique::thunk);
     LightingSetupGeometry::func = lighting.write_vfunc(0x6, LightingSetupGeometry::thunk);

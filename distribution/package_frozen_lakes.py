@@ -276,7 +276,7 @@ def source_files(source):
         ),
         "runtime/src/FrozenWater": (
             "Base.h", "CellWaters.cpp", "CellWaters.h", "Dds.cpp", "Dds.h", "EspCells.h", "Ice.cpp", "Ice.h", "IceClimate.h", "IceMap.cpp",
-            "IceMap.h", "Inflate.h", "WaterKind.h", "WaterTechnique.h",
+            "IceMap.h", "Inflate.h", "SpellIce.h", "WaterKind.h", "WaterTechnique.h",
         ),
         "runtime/shaders": ("IcePiece.hlsl", "IceShore.hlsl", "IceWater.hlsl"),
         "runtime/shaders/FrozenWater": ("Ice.hlsli", "LakeIce.hlsli", "ShoreIce.hlsli", "WaterIce.hlsli"),
