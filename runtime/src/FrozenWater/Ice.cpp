@@ -10,12 +10,13 @@
 
 namespace
 {
-    // Must match IcePiece.hlsl and FrozenWater/WaterIce.hlsli
+    // Must match IcePiece.hlsl, IceShore.hlsl and FrozenWater/WaterIce.hlsli
     constexpr UINT kFirstTextureSlot = 80;
     constexpr UINT kSamplerSlot = 15;
     constexpr UINT kFieldSlot = 9;
     constexpr UINT kFrameSlot = 13;
     constexpr UINT kPieceSlot = 10;
+    constexpr UINT kShoreSlot = 8;
     constexpr UINT kViews = 7;
     constexpr UINT kBoundViews = kViews + 3;  // and the scene behind a piece: its colour, its depth and the game's prepass depth, t87-t89
     constexpr std::size_t kMaxSpellIce = 24;
@@ -62,6 +63,7 @@ namespace
     ID3D11Device* gDevice = nullptr;
     ID3D11DeviceContext* gContext = nullptr;
     std::array<ID3D11PixelShader*, 2> gPieceShaders{};
+    std::array<ID3D11PixelShader*, 2> gShoreShaders{};
     std::array<ID3D11ShaderResourceView*, 5> gFields{};
     ID3D11Texture2D* gState = nullptr;
     ID3D11ShaderResourceView* gStateView = nullptr;
@@ -70,6 +72,8 @@ namespace
     ID3D11Buffer* gFieldBuffer = nullptr;
     ID3D11Buffer* gFrameBuffer = nullptr;
     ID3D11Buffer* gPieceBuffer = nullptr;
+    ID3D11Buffer* gShoreBuffer = nullptr;
+    ID3D11BlendState* gBlend = nullptr;
     ID3D11BlendState* gOpaque = nullptr;
     std::unordered_map<ID3D11DepthStencilState*, ID3D11DepthStencilState*> gDepthStates;
     RE::NiPointer<RE::NiTexture> gGroundSnow;
@@ -86,6 +90,26 @@ namespace
     // ENB draws the sun's shadow itself and leaves its own data where the game's shadow mask stands: read there, it flecks the ice
     bool gEnb = false;
     bool gPieceSeen = false;
+    const RE::BSRenderPass* gShorePass = nullptr;
+    bool gShoreSpecular = false;
+    // The 5 x 5 cells round the camera: must match FrozenWaterShore in IceShore.hlsl
+    struct Shore
+    {
+        std::array<std::array<float, 4>, 25> cells{};
+        std::array<float, 28> heights{};
+    };
+    static_assert(sizeof(Shore) == 32 * 16);
+    Shore gShore{};
+    float gShoreLow = 0.0f;
+    float gShoreHigh = 0.0f;
+    bool gShoreActive = false;
+    std::unordered_map<std::int64_t, std::uint64_t> gPieceCells;  // the cells a Frozen Lakes piece was last drawn in, and when
+
+    std::int64_t CellKey(std::int32_t a_x, std::int32_t a_y)
+    {
+        return static_cast<std::int64_t>(a_x) << 32 | static_cast<std::uint32_t>(a_y);
+    }
+
     // Frozen Lakes' pieces sit out the depth pass and the opaque pass and are drawn just before the scene's blended decals: the opaque
     // scene copied then holds the bed under them, which they show through their clear ice
     enum class Phase : std::uint8_t
@@ -191,6 +215,19 @@ namespace
         return { .ice = { gSettings.thickness, gSettings.white, gSettings.snow, gSettings.wet, gSettings.cover }, .floes = gSettings.floes, .kind = {}, .current = 0.0f };
     }
 
+    IceMap::Texel CellState(float a_x, float a_y)
+    {
+        const auto& texels = gMap.Texels();
+        const auto size = static_cast<int>(gMap.Size());
+        const auto center = gMap.Center();
+        const int x = static_cast<int>(std::floor((a_x - center.x) / kCellSize + static_cast<float>(size) * 0.5f));
+        const int y = static_cast<int>(std::floor((a_y - center.y) / kCellSize + static_cast<float>(size) * 0.5f));
+        const bool inside = !texels.empty() && x >= 0 && y >= 0 && x < size && y < size;
+        if (!gSettings.followClimate)
+            return inside && !texels[static_cast<std::size_t>(y) * size + x].kind.freezes ? IceMap::Texel{} : SliderState();
+        return inside ? texels[static_cast<std::size_t>(y) * size + x] : IceMap::Texel{};
+    }
+
     // False when the device refused a new texture: the one before stays bound and the upload is tried again at the next frame
     bool UploadStates(std::span<const IceMap::Texel> a_states, std::uint32_t a_size)
     {
@@ -292,6 +329,54 @@ namespace
         }
     }
 
+    // The ice along the shores of the 5 x 5 cells round the camera, as Open Shaders' Frozen Water fills them, and each cell's water height
+    void UpdateShore()
+    {
+        constexpr float climbThin = 10.0f, climbThick = 42.0f, fullThickness = 0.35f, noWater = -1e9f;
+        gShore.heights.fill(noWater);
+        constexpr std::size_t cameraCell = 25;
+        gShoreActive = false;
+        gShoreLow = std::numeric_limits<float>::max();
+        gShoreHigh = std::numeric_limits<float>::lowest();
+        auto* camera = RE::Main::WorldRootCamera();
+        if (!camera || gInterior || gField.active <= 0.0f) {
+            gShore.cells = {};
+            // No collar is drawn now, whatever the buffer still holds
+            static_cast<void>(UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)));
+            return;
+        }
+        const auto& eye = camera->world.translate;
+        const auto cameraX = static_cast<std::int32_t>(std::floor(eye.x / kCellSize)), cameraY = static_cast<std::int32_t>(std::floor(eye.y / kCellSize));
+        // The shader reads the cells round this cell, not round the camera of the frame it draws, which may have crossed into the next
+        gShore.heights[cameraCell] = static_cast<float>(cameraX);
+        gShore.heights[cameraCell + 1] = static_cast<float>(cameraY);
+        const auto now = GetTickCount64();
+        for (std::int32_t y = 0; y < 5; ++y) {
+            for (std::int32_t x = 0; x < 5; ++x) {
+                const std::int32_t cellX = cameraX + x - 2, cellY = cameraY + y - 2;
+                const auto [ice, floes, kind, current] = CellState((static_cast<float>(cellX) + 0.5f) * kCellSize, (static_cast<float>(cellY) + 0.5f) * kCellSize);
+                const float climb = std::lerp(climbThin, climbThick, std::clamp(ice.thickness / fullThickness, 0.0f, 1.0f));
+                const std::size_t i = static_cast<std::size_t>(y * 5 + x);
+                // A bank is snowed only in a cell where Frozen Lakes' ice was drawn lately: it decides which lakes are frozen
+                const auto seen = gPieceCells.find(CellKey(cellX, cellY));
+                const bool lakeIce = seen != gPieceCells.end() && now - seen->second < 10000;
+                const float cover = lakeIce ? std::clamp(ice.cover * 4.0f, 0.0f, 1.0f) : 0.0f;
+                gShore.cells[i] = { cover, ice.snow / kSnowRange, ice.wet, climb * (1.0f - 0.6f * ice.wet) };
+                const auto height = gMap.WaterHeight(cellX, cellY);
+                if (!height)
+                    continue;
+                gShore.heights[i] = *height;
+                if (cover > 0.0f) {
+                    gShoreActive = true;
+                    gShoreLow = std::min(gShoreLow, *height);
+                    gShoreHigh = std::max(gShoreHigh, *height);
+                }
+            }
+        }
+        // A collar not sent is not drawn this frame: the next one sends it again
+        gShoreActive = UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)) && gShoreActive;
+    }
+
     // Once a frame, at the first water drawn: the map and the light
     void UpdateFrame()
     {
@@ -307,6 +392,7 @@ namespace
         const bool snowReady = GroundSnowView() != nullptr;
         gStateChanged |= snowReady != (gField.groundSnowKind != 0);
         UpdateLight();
+        UpdateShore();
         if (!std::exchange(gStateChanged, false))
             return;
 
@@ -385,7 +471,7 @@ namespace
         UINT instanceCount = D3D11_SHADER_MAX_INTERFACES;
         std::array<ID3D11ShaderResourceView*, kBoundViews> views{};
         ID3D11SamplerState* sampler = nullptr;
-        std::array<ID3D11Buffer*, 3> buffers{};  // b9, b10, b13
+        std::array<ID3D11Buffer*, 4> buffers{};  // b9, b10, b13, b8
         ID3D11BlendState* blend = nullptr;
         std::array<float, 4> factor{};
         UINT mask = 0;
@@ -401,6 +487,7 @@ namespace
             gContext->PSGetConstantBuffers(kFieldSlot, 1, &buffers[0]);
             gContext->PSGetConstantBuffers(kPieceSlot, 1, &buffers[1]);
             gContext->PSGetConstantBuffers(kFrameSlot, 1, &buffers[2]);
+            gContext->PSGetConstantBuffers(kShoreSlot, 1, &buffers[3]);
             gContext->OMGetBlendState(&blend, factor.data(), &mask);
             gContext->OMGetDepthStencilState(&depth, &stencil);
         }
@@ -413,9 +500,10 @@ namespace
             gContext->PSSetConstantBuffers(kFieldSlot, 1, &buffers[0]);
             gContext->PSSetConstantBuffers(kPieceSlot, 1, &buffers[1]);
             gContext->PSSetConstantBuffers(kFrameSlot, 1, &buffers[2]);
+            gContext->PSSetConstantBuffers(kShoreSlot, 1, &buffers[3]);
             gContext->OMSetBlendState(blend, factor.data(), mask);
             gContext->OMSetDepthStencilState(depth, stencil);
-            for (IUnknown* held : std::initializer_list<IUnknown*>{ shader, sampler, buffers[0], buffers[1], buffers[2], blend, depth })
+            for (IUnknown* held : std::initializer_list<IUnknown*>{ shader, sampler, buffers[0], buffers[1], buffers[2], buffers[3], blend, depth })
                 if (held)
                     held->Release();
             for (auto* view : views)
@@ -441,6 +529,7 @@ namespace
         gContext->PSSetConstantBuffers(kFieldSlot, 1, &a_field);
         gContext->PSSetConstantBuffers(kPieceSlot, 1, &gPieceBuffer);
         gContext->PSSetConstantBuffers(kFrameSlot, 1, &gFrameBuffer);
+        gContext->PSSetConstantBuffers(kShoreSlot, 1, &gShoreBuffer);
     }
 
     // The shape just drawn, drawn once more with the game's vertex shader and buffers still bound and our pixel shader
@@ -562,6 +651,14 @@ namespace
         BindIce(gPieceShaders[gPieceSpecular ? 1 : 0], gFieldBuffer, gStateView, gHaveBehind);
     }
 
+    // A piece of land near frozen water: its collar of snow, blended over the land just drawn
+    void DrawShore(const RE::BSRenderPass* a_pass)
+    {
+        gFrame.inputs = 0;
+        if (gFieldUploaded && UploadFrame())
+            Redraw(a_pass, gShoreShaders[gShoreSpecular ? 1 : 0], gFieldBuffer, gStateView, gBlend, false);
+    }
+
     struct LightingSetupTechnique
     {
         static bool thunk(RE::BSShader* a_shader, std::uint32_t a_technique)
@@ -579,8 +676,20 @@ namespace
         {
             func(a_shader, a_pass, a_flags);
             gPiecePass = nullptr;
+            gShorePass = nullptr;
             constexpr std::uint32_t specular = 0x200, rimLighting = 0x800, ambientSpecular = 0x20000;
             const bool specularOut = (gLightingDescriptor & (specular | rimLighting | ambientSpecular)) != 0;
+            // The landscape (techniques 8 and 19) within the collar's reach of frozen water: the vertex outputs IceShore.hlsl reads
+            const std::uint32_t lightingTechnique = (gLightingDescriptor >> 24) & 0x3F;
+            if (gReady && a_pass && a_pass->geometry && (lightingTechnique == 8 || lightingTechnique == 19)) {
+                UpdateFrame();
+                const auto& bound = a_pass->geometry->worldBound;
+                if (gShoreActive && bound.center.z - bound.radius < gShoreHigh + 75.0f && bound.center.z + bound.radius > gShoreLow - 45.0f) {
+                    gShorePass = a_pass;
+                    gShoreSpecular = specularOut;
+                }
+                return;
+            }
             // Only the plain technique of an unskinned shape: the vertex outputs IcePiece.hlsl reads
             constexpr std::uint32_t skinned = 0x2, modelSpaceNormals = 0x4, projectedUV = 0x8000, worldMap = 0x40000, technique = 0x3F000000;
             if (!gReady || !a_pass || !a_pass->geometry || (gLightingDescriptor & (skinned | modelSpaceNormals | projectedUV | worldMap | technique)))
@@ -600,6 +709,11 @@ namespace
                 SwapPiece(a_pass);
             else
                 gPiecePass = a_pass;
+            const auto& bound = a_pass->geometry->worldBound;
+            const auto cell = [](float a_units) { return static_cast<std::int32_t>(std::floor(a_units / kCellSize)); };
+            for (std::int32_t y = cell(bound.center.y - bound.radius); y <= cell(bound.center.y + bound.radius); ++y)
+                for (std::int32_t x = cell(bound.center.x - bound.radius); x <= cell(bound.center.x + bound.radius); ++x)
+                    gPieceCells[CellKey(x, y)] = GetTickCount64();
             if (!std::exchange(gPieceSeen, true))
                 SKSE::log::info("Frozen Lakes' ice is drawn as this ice (descriptor {:08X})", gLightingDescriptor);
         }
@@ -613,7 +727,10 @@ namespace
             gSwapped.reset();
             if (gPiecePass && gPiecePass == a_pass)
                 DrawPiece(a_pass);
+            else if (gShorePass && gShorePass == a_pass)
+                DrawShore(a_pass);
             gPiecePass = nullptr;
+            gShorePass = nullptr;
             func(a_shader, a_pass, a_flags);
         }
         static inline REL::Relocation<decltype(thunk)> func;
@@ -857,6 +974,8 @@ namespace
         bool ok = true;
         ok &= (gPieceShaders[0] = LoadShader(folder / "IcePiece.cso")) != nullptr;
         ok &= (gPieceShaders[1] = LoadShader(folder / "IcePiece Spec.cso")) != nullptr;
+        ok &= (gShoreShaders[0] = LoadShader(folder / "IceShore.cso")) != nullptr;
+        ok &= (gShoreShaders[1] = LoadShader(folder / "IceShore Spec.cso")) != nullptr;
         for (std::size_t i = 0; i < fields.size(); ++i)
             ok &= (gFields[i] = Dds::Load(gDevice, folder / fields[i])) != nullptr;
 
@@ -877,11 +996,13 @@ namespace
             const D3D11_BUFFER_DESC desc{ .ByteWidth = a_size, .Usage = D3D11_USAGE_DYNAMIC, .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE, .MiscFlags = 0, .StructureByteStride = 0 };
             return SUCCEEDED(gDevice->CreateBuffer(&desc, nullptr, a_out));
         };
-        ok &= buffer(sizeof(Field), &gFieldBuffer) && buffer(sizeof(Frame), &gFrameBuffer) && buffer(5 * 16, &gPieceBuffer);
+        ok &= buffer(sizeof(Field), &gFieldBuffer) && buffer(sizeof(Frame), &gFrameBuffer) && buffer(5 * 16, &gPieceBuffer) && buffer(sizeof(Shore), &gShoreBuffer);
 
-        // A piece writes the colour target, not its alpha; the game's other targets keep what its own draw wrote
+        // The collar blends into the colour target only: the game's other targets keep what its own draw wrote
         D3D11_BLEND_DESC blend{};
         blend.IndependentBlendEnable = TRUE;
+        blend.RenderTarget[0] = { TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
+        ok &= SUCCEEDED(gDevice->CreateBlendState(&blend, &gBlend));
         blend.RenderTarget[0] = { FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE };
         // A piece also writes the normal target: its own normal, and no screen-space reflection over the ice's own
         blend.RenderTarget[2] = { FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
