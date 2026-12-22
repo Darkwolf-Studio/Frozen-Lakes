@@ -107,10 +107,13 @@ float4 main(PS_INPUT input) : SV_Target0
     [branch] if (FrameInputs & InputShadowMask)
         shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
     // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
-    const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55));
+    const float rise = smoothstep(9.0, 36.0, world.z - waterHeight);
+    const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55 * rise));
     float3 ground = 0.0;
     [branch] if (FrozenWaterGroundSnowKind != 0)
         ground = FrozenWater::SampleGroundSnow(frac(world.xy / FrozenWater::GroundSnowTile), uvDx, uvDy);
     const float3 snow = LakeSnowGamma(ground, grain, sky, sun, saturate(dot(normal, normalize(DirLightDirection))), shadow, 0.0);
-    return float4(max(lerp(snow, input.FogParam.rgb, input.FogParam.w), 0.0), collar * 0.98);
+    float2 drift = LakeSnowRelief(world.xy, uvDx * FrozenWater::GroundSnowTile, uvDy * FrozenWater::GroundSnowTile);
+    const float feather = saturate(collar + (drift.x - 0.5) * 2.6 * collar * (1.0 - collar));
+    return float4(max(lerp(snow * drift.y, input.FogParam.rgb, input.FogParam.w), 0.0), feather);
 }

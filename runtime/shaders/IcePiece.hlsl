@@ -121,6 +121,7 @@ PS_OUTPUT main(PS_INPUT input)
         clip(DiffuseTex.Sample(DiffuseSampler, input.TexCoord0).a * MaterialData.z * input.Color.a - AlphaTestRef.x);
 
     const float3 cameraRelative = input.WorldPosition.xyz;
+    const float2 snowDx = ddx(cameraRelative.xy), snowDy = ddy(cameraRelative.xy);
     const float3 view = normalize(cameraRelative);
     // The pixel's own depth read back through the frame's matrices, as the bed's is: under ENB the depth is drawn with another near plane than
     // those matrices tell, so only the ratio of the two distances is true, and the piece's true distance is POSITION1's
@@ -172,6 +173,9 @@ PS_OUTPUT main(PS_INPUT input)
     float4 shadowMask = 1.0;
     [branch] if (FrameInputs & InputShadowMask)
         shadowMask = ShadowMaskTex.Load(int3(input.Position.xy, 0));
+    // Snow is opaque and sits at the surface. Do not brighten it as the
+    // underwater sight line lengthens at a grazing angle.
+    const float snowShadow = shadowMask.x;
     // Fade the bed's shadow over a metre of water. The opaque fallback has no bed depth to measure, so keep the game's mask.
     if (FrameInputs & InputBehind)
         shadowMask = lerp(1.0, shadowMask, saturate(1.0 - behindPath));
@@ -191,8 +195,20 @@ PS_OUTPUT main(PS_INPUT input)
     float3 color = base * (sky + sun * sunCos * shadowMask.x + points);
     [branch] if (ice.snow > 0.0)
     {
-        const float3 snow = LakeSnowGamma(ice.snowTexel, 1.0, sky, sun, sunCos, shadowMask.x, points);
-        color = lerp(color, ToLinear(snow), ice.snow);
+        const float2 drift = LakeSnowRelief(cameraRelative.xy + FrameCamera.xy, snowDx, snowDy);
+        const float3 snow = LakeSnowGamma(ice.snowTexel, 1.0, sky, sun, sunCos, snowShadow, points) * drift.y;
+        float3 lit = ToLinear(snow);
+        // Carry snow already drawn on the bank over the join. Estimate vertical
+        // separation rather than using the view-ray length at shallow angles.
+        [branch] if ((FrameInputs & InputBehind) && behindPath < FrozenWater::LakeBehindPath)
+        {
+            const float clearance = behindPath * max(0.05, -view.z);
+            const float spread = 0.22 + 0.62 * drift.x;
+            const float margin = 1.0 - smoothstep(0.0, spread, clearance);
+            const float bank = smoothstep(0.38, 0.82, dot(behind, 0.33333) / max(dot(lit, 0.33333), 0.0001));
+            lit = lerp(lit, behind, margin * bank);
+        }
+        color = lerp(color, lit, ice.snow);
     }
     // The sun's glint and the sky's sheen on the clear ice, none on snow
     const float3 halfVector = normalize(sunDirection - view);

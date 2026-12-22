@@ -256,7 +256,7 @@ namespace FrozenWater
 			float body = lie * 0.68 + skin.z * 0.10 - (0.74 - 0.58 * saturate(state.snow * 9.0)) + state.shore * 0.80;
 			[branch] if (body > -0.26 && body < 0.074)
 				body += 0.30 * driftTex.SampleGrad(noiseSampler, mul(turn, uv) * 4.3, mul(turn, uvDx) * 4.3, mul(turn, uvDy) * 4.3).w - 0.04;
-			surface.snow = saturate(body * 30.0);
+			surface.snow = smoothstep(-0.019, 0.052, body);
 		}
 
 		float floeShade = 0.0;

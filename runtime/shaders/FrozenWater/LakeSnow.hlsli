@@ -1,3 +1,14 @@
+// Use the same filtered drift field on both sides of the waterline.
+float2 LakeSnowRelief(float2 world, float2 dx, float2 dy)
+{
+    float4 drift = FrozenWaterDrift.SampleGrad(FrozenWaterSampler, world / 416.0, dx / 416.0, dy / 416.0);
+    const float2x2 turn = float2x2(0.8, -0.6, 0.6, 0.8) / 158.0;
+    float4 pack = FrozenWaterDrift.SampleGrad(FrozenWaterSampler, mul(turn, world), mul(turn, dx), mul(turn, dy));
+    float flecks = 0.64 * drift.w + 0.36 * pack.w;
+    float slope = dot((drift.xy - 0.5) + (pack.xy - 0.5) * 0.48, FrameSunDirection.xy);
+    return float2(flecks, 1.0 + slope * 0.18 + (flecks - 0.5) * 0.14);
+}
+
 // One diffuse response for settled snow, independent of the surface below it.
 // The ground texture is sampled in world space in both passes. Use its grain,
 // not its baked blue light, so the weather supplies the colour only once.
