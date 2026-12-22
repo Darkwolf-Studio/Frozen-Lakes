@@ -1,11 +1,12 @@
-Frozen Lakes VR Patch 1.0.6
+Frozen Lakes VR Patch 1.1.0
 
-Use this patch with the Frozen Lakes 1.0.5 main download. Replace any older VR
-patch. The main download supplies the lake meshes, map, settings and ESP.
-This patch uses the same shoreline checks as the desktop plugin.
+Install the Frozen Lakes 1.1.0 main download first. It supplies the lake
+meshes, map, settings and ESP. Replace any older VR patch with this one.
 
 This experimental patch supports Skyrim VR 1.4.15 for Windows. Headset gameplay is
-unconfirmed.
+unconfirmed. VR uses the shared shoreline and ice weight rules. The new NPC
+walking routes and Frozen Water shaders are desktop-only features. Leave the
+main file's shader assets in place. The VR DLL ignores them and FrozenWater.ini.
 
 1. Install SKSEVR 2.0.12, VR Address Library for SKSEVR and the Microsoft Visual C++
    x64 runtime.
@@ -15,8 +16,8 @@ unconfirmed.
 4. Start the game through sksevr_loader.exe.
 
 If the lakes stay open in winter, check Documents/My Games/Skyrim VR/SKSE.
-The current FrozenLakes.log should begin with Frozen Lakes 1.0.6.0. If the log
-is missing, check sksevr.log and confirm the VR patch wins the DLL conflict.
+Look for "Frozen Lakes 1.1.0.0" and a 1.4.15 host in FrozenLakes.log. If the
+log is missing, check sksevr.log and confirm the VR patch wins the DLL conflict.
 
 SKSEVR
 https://skse.silverlock.org/

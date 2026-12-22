@@ -1,7 +1,7 @@
-Frozen Lakes 1.0.3 desktop and 1.0.4 VR patch
+Frozen Lakes 1.1.0 desktop and VR patch
 Native dependency sources
 
-These are the upstream revisions for the desktop and VR plugins. Clone CommonLibSSE-NG with its submodules.
+These are the upstream revisions for the desktop and VR plugins. Clone CommonLibSSE-NG with its submodules. The six desktop pixel shaders use the x64 fxc.exe from Windows SDK 10.0.26100.0. See runtime/README.txt for rebuild instructions.
 
 Desktop plugin
 CommonLibSSE-NG v6.7.1

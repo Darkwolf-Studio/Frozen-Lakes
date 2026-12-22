@@ -1,12 +1,71 @@
-Frozen Lakes 1.0.5
+Frozen Lakes 1.1.0
+
+Installation for Windows
+
+1. Check SkyrimSE.exe under Properties > Details. Install SKSE64 and Address
+   Library for your version and storefront, plus the Microsoft Visual C++ x64
+   runtime. For Skyrim VR, use SKSEVR and VR Address Library instead.
+2. Install the main Frozen Lakes file with Mod Organizer 2 or Vortex. Enable
+   FrozenLakes.esp. For VR, install the 1.1.0 VR patch after the main file and
+   let the patch overwrite SKSE/Plugins/FrozenLakes.dll.
+3. Deploy if you use Vortex. Start Skyrim through SKSE or SKSEVR.
 
 Updating from an earlier version
 
-Close Skyrim and install the new main file over the old version. Keep your
-SKSE/Plugins/FrozenLakes.ini settings. VR users must also update the VR patch
-and let it overwrite the main DLL. Use the 1.0.6 VR patch with main file 1.0.5.
-Let the main file supply both FrozenLakes.tsv and FrozenLakeBasins.tsv.
-An older copy of either file can leave gaps in the ice near the shore.
+Close Skyrim. Back up any custom INI settings and replace the old main file.
+Keep the new ESP, meshes, lake tables and shader files together. An older table
+can leave gaps in the ice. Copy your changes into the new FrozenLakes.ini and
+keep FrozenLakes.user.ini if you saved settings in the menu. VR users must also
+replace the old patch with the 1.1.0 patch.
+
+Finding the ice
+
+Visit Half-Moon Mill on Lake Ilinalta in winter. By default, winter runs from Evening
+Star through Sun's Dawn. Skyrim begins in Last Seed, when the lake is usually open
+water. As the seasons change, ice grows or recedes between visits.
+
+With Survival Mode on, the lake near you responds to Skyrim's outdoor cold level. If
+Survival Mode is off or its reading is unavailable, Frozen Lakes uses active
+Frostfall temperatures when available. Without either, the lake follows its usual
+seasonal cycle.
+
+In SKSE/Plugins/FrozenLakes.ini, Mode=Auto follows Seasons of Skyrim when available
+or Skyrim's calendar otherwise. For year-round ice, close the game and set
+Mode=AlwaysFrozen under [Seasons]. Adjust brightness, tint and timing in the INI or
+with the optional SKSE Menu Framework.
+Saved menu settings in FrozenLakes.user.ini take precedence over the same
+settings in FrozenLakes.ini.
+
+Crossing the ice
+
+On desktop, NPCs can plan routes across solid ice and around holes. They may
+take another route while the shore loads or when a gap cuts off a crossing.
+
+NPCs and creatures can break the ice under their weight. Long animals such
+as horses, bears, sabre cats and mammoths can straddle the openings and do
+not break through under their own weight. Smaller mounts carry the weight
+of their rider's gear. A hole stays open while someone is in it.
+
+Set DangerPercent under [Ice] in SKSE/Plugins/FrozenLakes.ini or use the
+Ice danger page in SKSE Menu Framework. The default is 100. Raise it up to
+300 for more risk, or set it to 0 to prevent weight from breaking the ice.
+Fire, strikes and shock still affect the ice at 0.
+
+Ice and shore on desktop
+
+With vanilla lighting or ENB, snow blends across the bank and the frozen
+lake. You can see the lake bed through clear patches where the renderer can
+read the scene behind the ice. Newly frozen holes can look darker for up to
+48 game hours. This visual effect resets when you load a save.
+
+Keep SKSE/Plugins/FrozenWater and FrozenWater.ini with the main file. The
+INI controls the appearance of the desktop shader. Its default settings
+follow the local climate. Change the season and ice danger in FrozenLakes.ini.
+
+When Community Shaders or Open Shaders is loaded, Frozen Lakes leaves
+lighting to that framework, even if its ice feature is disabled. Ice still
+forms and breaks. VR uses the original materials and omits the new NPC
+routes and desktop shader.
 
 Shorelines and hot springs
 
@@ -25,37 +84,6 @@ Nearby ducks, swans and geese can regain their footing on solid ice if their
 race supports walking. Frozen Lakes checks the race or skeleton before moving
 a swimming bird. It leaves open water, broken ice and quest actors alone.
 Decorative models and scripted movement are outside this check.
-
-Installation for Windows
-
-1. Find your game version under SkyrimSE.exe > Properties > Details. Install SKSE64
-   and Address Library for that version and storefront, plus the Microsoft Visual C++
-   x64 runtime.
-2. Install the main Frozen Lakes file with Mod Organizer 2 or Vortex. Enable
-   FrozenLakes.esp and deploy if you use Vortex.
-3. Start the game through SKSE. Skyrim VR also needs the separate VR patch.
-
-Finding the ice
-
-Visit Half-Moon Mill on Lake Ilinalta in winter. By default, winter runs from Evening
-Star through Sun's Dawn. Skyrim begins in Last Seed, when the lake is usually open
-water. As the seasons change, ice grows or recedes between visits.
-
-With Survival Mode on, the lake near you responds to Skyrim's outdoor cold level. If
-Survival Mode is off or its reading is unavailable, Frozen Lakes uses active
-Frostfall temperatures when available. Without either, the lake follows its usual
-seasonal cycle.
-
-In SKSE/Plugins/FrozenLakes.ini, Mode=Auto follows Seasons of Skyrim when available
-or Skyrim's calendar otherwise. For year-round ice, close the game and set
-Mode=AlwaysFrozen under [Seasons]. Adjust brightness, tint and timing in the INI or
-with the optional SKSE Menu Framework.
-
-NPCs and creatures load the ice as you do, and a mount carries its rider's gear.
-DangerPercent under [Ice], or the Ice danger page of the menu, sets how readily the
-ice gives way under weight: 0 never, 100 as before, up to 300. A four-legged body
-longer than the ice's holes - a horse, a bear, a sabre cat, a mammoth - would stand
-over any hole on its legs, so it never breaks the ice.
 
 Using other mods
 

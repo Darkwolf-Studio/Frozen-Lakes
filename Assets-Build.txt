@@ -1,4 +1,4 @@
-Frozen Lakes 1.0.4
+Frozen Lakes 1.1.0
 Building the lake data
 
 Run the commands below from the source root on Windows. The build reads Skyrim's master files and writes two directories under build/. Use empty output directories for a fresh build.
@@ -32,6 +32,8 @@ Set the three input paths for your installation. The PyNifly directory must cont
 
 The final step creates FrozenLakes.esp and assembles the art and tables it references. The shipped game data can also be used as the --data input to rebuild the ESP and assemble a new output directory using the Python standard library alone.
 
-The builder also generates Seasons/FrozenLakes_SNOW.ini from the ice statics in FrozenLakes.esp. Keep the local form IDs and plugin name together when rebuilding the list.
+The builder generates Seasons/FrozenLakes_SNOW.ini from the ice statics in FrozenLakes.esp and the hot spring records. Keep the local form IDs and plugin name together when rebuilding the list. Seasons/FrozenLakes_WIN.ini preserves the hot spring bed in winter.
+
+The desktop shader uses five additional DDS files under runtime/Data/SKSE/Plugins/FrozenWater. The packager copies them and the six compiled shaders directly from the source tree. For shader rebuild instructions see runtime/README.txt.
 
 The original Ice NG tile supplies the mesh and collision. See Ice NG mesh notice.txt for its terms. The five texture inputs in assets/materials are from ambientCG and Poly Haven. See assets/materials/Credits.txt for the authors and licenses.

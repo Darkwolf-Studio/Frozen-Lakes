@@ -1,19 +1,23 @@
-Frozen Lakes 1.0.6 source
+Frozen Lakes 1.1.0 source
 
-This source builds the 1.0.5 desktop plugin and the 1.0.6 VR patch. Use the VR patch with the 1.0.5 main file.
+Use the 1.1.0 VR patch with the 1.1.0 main file. The source archive contains the build inputs for both editions. Install the main download to play.
 
-Build the Windows desktop or VR plugin and the matching lake data from this directory.
+Build on Windows from this directory.
 
 1. Follow Assets-Build.txt to generate the ice meshes, textures, lake tables and FrozenLakes.esp in build/release-data.
-2. Follow runtime/README.txt to compile FrozenLakes.dll for your edition.
+2. Follow runtime/README.txt to compile the desktop FrozenLakes.dll. To make the VR patch as well, build the VR DLL in its separate output directory.
 3. Package the files with Python 3.11 or later.
 
-  python distribution/package_frozen_lakes.py build/release-data runtime/Data/SKSE/Plugins/FrozenLakes.dll . ../Frozen-Lakes-1.0.5.zip
+  python distribution/package_frozen_lakes.py build/release-data runtime/Data/SKSE/Plugins/FrozenLakes.dll . ../Frozen-Lakes-1.1.0.zip
 
 To include the separate VR download, add the following to that command.
 
   --vr-dll runtime/build/vr/VR/SKSE/Plugins/FrozenLakes.dll
 
-The packager writes the main download, source archive and any requested VR patch alongside one another.
+The source includes six compiled desktop shaders and their HLSL. To rebuild and compare them during packaging, also pass --fxc followed by the full path to the Windows SDK x64 fxc.exe. See runtime/README.txt for the compiler and shader variants.
+
+Use unsigned Release DLLs without a PE checksum. The packager makes temporary copies for distribution. It replaces the absolute build directories in recognized source file diagnostics with relative prefixes of the same length, preserving filenames and offsets. Unexpected paths or a signature stop the build. The original DLLs stay untouched.
+
+Choose an output directory outside the source tree. The packager writes Frozen-Lakes-1.1.0.zip, Frozen-Lakes-1.1.0-Source.zip and, if requested, Frozen-Lakes-1.1.0-VR-Patch.zip alongside one another. It checks the DLL versions and editions, INI defaults, assets and archive contents before replacing any existing copies.
 
 For a shoreline patch, see maps/README.txt. The native dependency versions are listed in licenses/Native dependency sources.txt. License and attribution details are in LICENSE.txt, Third-party notices.txt and Ice NG mesh notice.txt.

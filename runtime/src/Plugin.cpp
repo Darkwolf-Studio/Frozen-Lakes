@@ -2406,11 +2406,7 @@ namespace
     }
 }
 namespace {
-#ifdef FROZEN_LAKES_VR_ONLY
-    constexpr REL::Version pluginVersion{1,0,6,0};
-#else
-    constexpr REL::Version pluginVersion{1,0,5,0};
-#endif
+    constexpr REL::Version pluginVersion{1,1,0,0};
     bool accepts(const SKSE::QueryInterface* skse) {
 #ifdef FROZEN_LAKES_VR_ONLY
         return skse && lake_runtime::supportsVR(lake_runtime::components(skse->RuntimeVersion()),skse->IsEditor());

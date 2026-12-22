@@ -1,6 +1,9 @@
 Frozen Lakes credits
 
-Frozen Lakes and the original Ice NG mesh are by Ckw25. The Frozen Lakes native code is available under the GNU General Public License, version 3. The ice mesh has its own terms. The source archive is available with the mod's downloads.
+Frozen Lakes is by Ckw25 and Izzydoingit. The Frozen Lakes native code is available under the GNU General Public License, version 3. Ckw25's original Ice NG mesh has its own terms. See the source download for the code and build instructions.
+
+Izzydoingit contributed NPC paths, ice weight and refreezing behavior, the Frozen Water renderer and its five texture maps (bubbles, cracks, drift, floes and skin). The renderer shares shader code with Open Shaders' Frozen Water. The CC0 material credits below cover the ambientCG and Poly Haven inputs.
+https://www.nexusmods.com/profile/Izzydoingit
 
 The plugins use alandtse's CommonLibSSE-NG, licensed under GPL-3.0-or-later with its Modding Exception and GPL-3.0 Linking Exception. The accompanying license texts include Ryan McKenzie's original MIT notice and notices for the SDK's dependencies.
 https://github.com/alandtse/CommonLibSSE-NG
