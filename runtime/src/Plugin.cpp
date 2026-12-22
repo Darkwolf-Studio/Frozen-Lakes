@@ -26,6 +26,7 @@
 #include "LakeRuntime.h"
 #ifdef FROZEN_LAKES_ICE_SHADER
 #include "FrozenWater/Ice.h"
+#include "FrozenWater/WaterTechnique.h"
 #endif
 #include "LakePaths.h"
 #include <atomic>
@@ -2342,7 +2343,7 @@ namespace
         using MI=SKSE::MessagingInterface;
 #ifdef FROZEN_LAKES_ICE_SHADER
         if(m->type==MI::kPostPostLoad) {
-            if(!otherLakeRuntime() && !GetModuleHandleW(L"CommunityShaders.dll")) Ice::InstallHooks();
+            if(!otherLakeRuntime() && !WaterTechnique::ExternalRenderer(GetModuleHandleW)) Ice::InstallHooks();
             return;
         }
 #endif
@@ -2354,9 +2355,8 @@ namespace
                 return;
             }
 #ifdef FROZEN_LAKES_ICE_SHADER
-            // Open Shaders draws this ice itself (its Frozen Water feature); it and Community Shaders replace the game shaders the ice is drawn with
-            if(!GetModuleHandleW(L"CommunityShaders.dll")) Ice::Install();
-            else spdlog::info("Community Shaders or Open Shaders is loaded; the ice shader of Frozen Lakes stands down.");
+            if(!WaterTechnique::ExternalRenderer(GetModuleHandleW)) Ice::Install();
+            else spdlog::info("External renderer detected. Frozen Lakes leaves ice shading to the active renderer.");
 #endif
             loadMap();
             if(!tileBase || worlds.empty()) return;

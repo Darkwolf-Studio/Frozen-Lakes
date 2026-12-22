@@ -2,6 +2,7 @@
 #include "FrozenWater/WaterTechnique.h"
 #include <memory>
 #include <set>
+#include <string_view>
 using namespace lake_shore;
 
 namespace {
@@ -64,6 +65,16 @@ namespace {
 }
 
 int main() {
+    // An ENB proxy can coexist with the standalone shader. Either shader
+    // framework must own lighting exclusively even when both are present.
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        const auto loaded = [mask](std::wstring_view name) {
+            return ((mask & 1) && name == L"CommunityShaders.dll") ||
+                   ((mask & 2) && name == L"OpenShaders.dll") ||
+                   ((mask & 4) && name == L"d3d11.dll");
+        };
+        if (WaterTechnique::ExternalRenderer(loaded) != ((mask & 3) != 0)) return 110;
+    }
     {
         WaterTechnique::ShoreBounds bounds;
         if (bounds.Intersects(0, 0, 0, 5000)) return 101;

@@ -9,6 +9,13 @@
 /** @brief What our pixel shaders are told of a draw: which of the game's textures it bound. */
 namespace WaterTechnique
 {
+    // Both packages can own the game's lighting pass. This only decides
+    // whether we may hook it, not whether their ice feature is enabled.
+    constexpr bool ExternalRenderer(auto&& loaded)
+    {
+        return loaded(L"CommunityShaders.dll") || loaded(L"OpenShaders.dll");
+    }
+
     // Tracks the exact contents of a dedicated dynamic constant buffer.
     // A failed write or resource recreation invalidates every cached byte.
     template <class T>
