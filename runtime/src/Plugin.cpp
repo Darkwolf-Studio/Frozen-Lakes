@@ -93,6 +93,8 @@ namespace
         std::uint8_t bin;
         lake_pressure::Result event;
         float weight;
+        // Who stood there: the player or any other actor on the ice.
+        RE::ActorHandle actor;
     };
     struct Pending {
         Active ref;
@@ -136,12 +138,30 @@ namespace
     std::size_t nextPatch{};
     std::deque<Patch> waitingForCell;
     Splits splitPatches,frontSplits;
+    BorrowedSplits crowdSplits;
+    // New sheets started in one update. The streaming loop and the breaks under
+    // the crowd share it.
+    struct StreamBudget {
+        unsigned created{},attempted{};
+        bool room() const { return created<10 && attempted<60 && pending.size()<48 && retiring.size()<384; }
+    };
+    StreamBudget streamed;
     Tile previous{};
-    bool dirty=true, airborne=false, rescueOnEntry=true, loggedCollision=false;
-    float highZ{};
-    RE::NiPoint3 lastAirPosition{};
-    Clock::time_point lastAirSample{};
-    lake_pressure::Tracker pressure;
+    bool dirty=true, rescueOnEntry=true, loggedCollision=false;
+    // One walker's crossing: its pressure tracker and the height of a jump or
+    // fall it is in. The player has one; every other actor standing on the ice
+    // gets its own while it stays near (walkers, by form ID).
+    struct Walker {
+        lake_pressure::Tracker pressure;
+        lake_pressure::Owed owed;
+        bool airborne{};
+        float highZ{};
+        RE::NiPoint3 lastAirPosition{};
+        Clock::time_point lastAirSample{};
+        void reset() { pressure.reset(); owed.clear(); airborne=false; }
+    };
+    Walker you;
+    std::unordered_map<RE::FormID,Walker> walkers;
     Clock::time_point refresh{};
     std::atomic_bool running=false, queued=false;
     std::atomic_uint generation{};
@@ -496,8 +516,10 @@ namespace
         }
         swimmerPocket.reset();
         arrowHits={};
-        pressure.reset();
+        you.reset();
+        walkers.clear();
         lake_gear::reset();
+        lake_gear::forgetActors();
         lake_mills::reset();
         shoreUpdate=shoreScan={};
         shoreBirds.clear();
@@ -514,8 +536,8 @@ namespace
             cleanup={};
         }
         pending.clear(); retry.clear(); waitingForCell.clear(); desired.clear();
-        live.clear(); byRef.clear(); inspected.clear(); wanted.clear(); visualHandoff.clear(); recent.clear(); flameHeat={}; splitPatches.clear(); frontSplits.clear();
-        currentWorld=0; lastScannedCell=0; dirty=true; airborne=false; rescueOnEntry=true; loggedCollision=false;
+        live.clear(); byRef.clear(); inspected.clear(); wanted.clear(); visualHandoff.clear(); recent.clear(); flameHeat={}; splitPatches.clear(); frontSplits.clear(); crowdSplits.clear();
+        currentWorld=0; lastScannedCell=0; dirty=true; rescueOnEntry=true; loggedCollision=false;
     }
     void removePatch(Patch p,bool replacement=false) {
         auto a=live.find(p);
@@ -561,6 +583,13 @@ namespace
         for(auto it=pending.begin();it!=pending.end();) {
             auto p=it->first;
             auto& candidate=it->second;
+            if(candidate.underfoot && !lake_pressure::mayBreak(lake_settings::snapshot().danger)) {
+                // The danger was set to 0 while the broken tile loaded.
+                ++streamStats.cancelled;
+                cancel(candidate);
+                it=pending.erase(it);
+                continue;
+            }
             auto ref=placed(candidate.ref);
             const bool idle=ref && candidate.requestedFrame!=lake_draws::frame() && queueIdle(ref->GetParentCell());
             auto* model=idle ? ref->Get3D() : nullptr;
@@ -794,7 +823,7 @@ namespace
             spdlog::info("Lake ice cracked by {} at ({:.0f}, {:.0f}), tile ({}, {})",
                          cause,h.point.x,h.point.y,h.tile.x,h.tile.y);
     }
-    Hit supportingIce(RE::PlayerCharacter* pc,const RE::NiPoint3& feet) {
+    Hit supportingIce(RE::Actor* pc,const RE::NiPoint3& feet) {
         const Tile tile{axis(feet.x),axis(feet.y)};
         if(!worlds.at(currentWorld).frozen.contains(tile)) return {};
         auto* ctl=pc->GetCharController();
@@ -824,16 +853,64 @@ namespace
         if(pick.pickFailed || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) return {};
         return contact(RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable));
     }
-    float soleClearance(RE::PlayerCharacter* pc) {
+    // How wide an opening the actor's body needs to drop through. The
+    // player keeps her own numbers: her capsule, or 24 units. Every other
+    // actor is measured by its character controller's shapes (most are
+    // lists, a horse's 105 by 232 units, a mammoth's a MOPP tree). A long
+    // body stands on legs at both ends and bridges any hole shorter than
+    // itself (a horse and a sabre cat that broke the ice stood over the
+    // hole), so the hole must reach its far corner; an upright one drops
+    // through by its narrow side (a giant, 100 by 149, fell into holes far
+    // shorter).
+    float soleClearance(RE::Actor* pc) {
         const auto worldScale=RE::bhkWorld::GetWorldScale();
         float radius=24.f * pc->GetScale();
-        for(const auto& shell:pc->GetCharController()->shapes) {
+        auto* controller=pc->GetCharController();
+        if(!controller) return radius+3.f;
+        const bool player=pc->IsPlayerRef();
+        RE::hkTransform identity{};
+        identity.rotation.col0=RE::hkVector4(1.f,0.f,0.f,0.f);
+        identity.rotation.col1=RE::hkVector4(0.f,1.f,0.f,0.f);
+        identity.rotation.col2=RE::hkVector4(0.f,0.f,1.f,0.f);
+        // One box round all the controller's shapes, in its own frame.
+        float low[2]{std::numeric_limits<float>::infinity(),std::numeric_limits<float>::infinity()};
+        float high[2]{-std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()};
+        for(const auto& shell:controller->shapes) {
             if(!shell || !shell->referencedObject || !(worldScale>0.f)) continue;
             auto* shape=static_cast<const RE::hkpShape*>(shell->referencedObject.get());
-            if(shape->type==RE::hkpShapeType::kCapsule) {
-                const float physical=static_cast<const RE::hkpCapsuleShape*>(shape)->radius/worldScale;
-                if(std::isfinite(physical)) radius=std::max(radius,physical);
+            if(player) {
+                if(shape->type==RE::hkpShapeType::kCapsule) {
+                    const float physical=static_cast<const RE::hkpCapsuleShape*>(shape)->radius/worldScale;
+                    if(std::isfinite(physical)) radius=std::max(radius,physical);
+                }
+                continue;
             }
+            RE::hkAabb box{};
+            shape->GetAabbImpl(identity,0.f,box);
+            alignas(16) float lo[4], hi[4];
+            _mm_store_ps(lo,box.min.quad);
+            _mm_store_ps(hi,box.max.quad);
+            for(int axis=0;axis<2;++axis) {
+                if(!std::isfinite(lo[axis]) || !std::isfinite(hi[axis])) continue;
+                low[axis]=std::min(low[axis],lo[axis]/worldScale);
+                high[axis]=std::max(high[axis],hi[axis]/worldScale);
+            }
+        }
+        if(!player && low[0]<=high[0] && low[1]<=high[1]) {
+            // Every four-legged body read is at least twice as long as it is
+            // wide (a bear 2.0, a horse 2.2, a mammoth 2.4); an upright one at
+            // most 1.5 (a giant 1.49, a person 1.4).
+            constexpr float longBody=1.75f;
+            const float sizeX=high[0]-low[0], sizeY=high[1]-low[1];
+            // Reaches from the actor's own position, as the hole's clearance is
+            // measured from it: a box can sit off-centre.
+            const float reachX=std::max(std::abs(low[0]),std::abs(high[0]));
+            const float reachY=std::max(std::abs(low[1]),std::abs(high[1]));
+            // A long body bridges unless the hole takes all of it, to its far
+            // corner; an upright one drops through by its narrow side.
+            const bool longBodied=std::max(sizeX,sizeY)>=std::min(sizeX,sizeY)*longBody;
+            const float physical=longBodied ? std::hypot(reachX,reachY) : (sizeX<=sizeY ? reachX : reachY);
+            if(std::isfinite(physical)) radius=std::max(radius,physical);
         }
         return radius+3.f;
     }
@@ -848,22 +925,41 @@ namespace
                 return !w.frozen.contains(neighbor) || readySupport({neighbor,1});
             });
     }
-    // A rim may finish streaming after the player has stepped off the
+    // The walker of an actor: the player's own, or the one an actor on the ice
+    // was given (none once it has left).
+    Walker* walkerOf(const RE::Actor* actor) {
+        if(!actor) return nullptr;
+        if(actor->IsPlayerRef()) return &you;
+        const auto it=walkers.find(actor->GetFormID());
+        return it==walkers.end() ? nullptr : &it->second;
+    }
+    // A rim may finish streaming after the walker has stepped off the
     // original sheet. Recheck support and boot clearance before opening it.
     bool commitPressure(Patch p,const Underfoot& hit) {
-        auto* pc=RE::PlayerCharacter::GetSingleton();
+        if(!lake_pressure::mayBreak(lake_settings::snapshot().danger)) return false;
+        const auto actor=hit.actor.get();
+        auto* pc=actor.get();
         if(!pc || pc->IsInMidair() || pc->IsSwimming() || pc->IsOnMount()) return false;
+        // An actor that died, went or was thrown since it rolled the break
+        // opens nothing; the player's walker always exists, another actor's
+        // may have been let go by a pause, and only a deferral needs it.
+        if(!pc->IsPlayerRef() && (pc->IsDead() || pc->IsDisabled() || pc->IsDeleted() || pc->IsInRagdollState() ||
+           pc->IsFlying() || pc->IsGhost() || pc->IsSummoned() || pc->IsCommandedActor() ||
+           !pc->GetWorldspace() || pc->GetWorldspace()->GetFormID()!=currentWorld)) return false;
+        Walker spare;
+        auto* walker=walkerOf(pc);
+        if(!walker) walker=&spare;
         const auto pos=pc->GetPosition();
         const auto support=supportingIce(pc,pos);
         if(support.id!=hit.support || support.tile!=p.first || !readySupport(support.patch)) return false;
         if(!canOpen(p.first)) {
-            pressure.deferBreak();
+            walker->pressure.deferBreak();
             return false;
         }
         const auto* bank=lake_edges::find(currentWorld,p.first);
         const auto site=lake_holes::siteAt(bank,0,p.first,pos.x,pos.y);
         if(site.bin!=hit.bin || site.clearance<soleClearance(pc)) {
-            pressure.deferBreak();
+            walker->pressure.deferBreak();
             return false;
         }
         {
@@ -871,36 +967,44 @@ namespace
             if(!strike(worlds.at(currentWorld).damage,p.first,1.f,hour(),hit.bin,0)) return false;
         }
         dirty=true;
-        spdlog::info("Lake ice gave way {} at ({:.0f}, {:.0f}), equipped weight {:.1f}",
-            hit.event==lake_pressure::Result::landing?"on landing":"underfoot",pos.x,pos.y,hit.weight);
+        if(pc->IsPlayerRef())
+            spdlog::info("Lake ice gave way {} at ({:.0f}, {:.0f}), equipped weight {:.1f}",
+                hit.event==lake_pressure::Result::landing?"on landing":"underfoot",pos.x,pos.y,hit.weight);
+        else
+            spdlog::info("Lake ice gave way {} {:08X} at ({:.0f}, {:.0f}), load {:.2f}",
+                hit.event==lake_pressure::Result::landing?"on the landing of":"under",pc->GetFormID(),pos.x,pos.y,hit.weight);
         return true;
     }
-    void updatePressure(RE::PlayerCharacter* pc,const RE::NiPoint3& pos,Clock::time_point now) {
+    // One step of a walker on the ice. `weigh` answers {load, weight}: the
+    // curve's load (1 = the player's top of 110 weight) and what the log
+    // names; it is asked only once the walker stands on supporting ice.
+    template<class Weigh>
+    void updatePressure(RE::Actor* pc,Walker& walker,const RE::NiPoint3& pos,Clock::time_point now,Weigh&& weigh) {
+        auto& pressure=walker.pressure;
         if(pc->IsSwimming() || pc->IsOnMount()) {
-            pressure.reset();
-            airborne=false;
+            walker.reset();
             return;
         }
-        if(airborne) {
-            const auto dt=std::chrono::duration<double>(now-lastAirSample).count();
-            const double lateral=std::hypot(double(pos.x)-lastAirPosition.x,double(pos.y)-lastAirPosition.y);
-            if(dt<=0 || dt>2 || lateral>96+1500*dt || std::abs(pos.z-lastAirPosition.z)>250+4000*dt)
-                airborne=false;
+        if(walker.airborne) {
+            const auto dt=std::chrono::duration<double>(now-walker.lastAirSample).count();
+            const double lateral=std::hypot(double(pos.x)-walker.lastAirPosition.x,double(pos.y)-walker.lastAirPosition.y);
+            if(dt<=0 || dt>2 || lateral>96+1500*dt || std::abs(pos.z-walker.lastAirPosition.z)>250+4000*dt)
+                walker.airborne=false;
         }
         if(pc->IsInMidair()) {
-            highZ=airborne?std::max(highZ,pos.z):pos.z;
-            lastAirPosition=pos;
-            lastAirSample=now;
-            airborne=true;
+            walker.highZ=walker.airborne?std::max(walker.highZ,pos.z):pos.z;
+            walker.lastAirPosition=pos;
+            walker.lastAirSample=now;
+            walker.airborne=true;
             pressure.reset();
             return;
         }
-        const float drop=airborne ? std::max(0.f,highZ-pos.z) : 0.f;
-        airborne=false;
+        const float drop=walker.airborne ? std::max(0.f,walker.highZ-pos.z) : 0.f;
+        walker.airborne=false;
         const auto h=supportingIce(pc,pos);
-        if(!h.id) { pressure.reset(); return; }
+        if(!h.id) { pressure.reset(); walker.owed.clear(); return; }
         const double seconds=std::chrono::duration<double>(now.time_since_epoch()).count();
-        const float weight=lake_gear::equippedWeight(pc);
+        const auto [load,weight]=weigh();
         const auto when=hour();
         auto& w=worlds.at(currentWorld);
         bool weakened;
@@ -908,16 +1012,29 @@ namespace
             std::scoped_lock guard(damageMutex);
             weakened=weakAtFoot(w.damage,h.tile,when,pos.x,pos.y);
         }
-        auto event=pressure.step(pos.x,pos.y,seconds,weight,drop,lake_gear::random01,weakened);
+        const float danger=lake_settings::snapshot().danger;
+        auto event=pressure.stepLoad(pos.x,pos.y,seconds,load,drop,lake_gear::random01,weakened,danger);
+        if(event!=lake_pressure::Result::none) walker.owed.clear();
+        else event=walker.owed.due(h.tile.x,h.tile.y,seconds,danger);
         if(event==lake_pressure::Result::none) return;
+        const bool crowd=!pc->IsPlayerRef();
         const auto* bank=lake_edges::find(currentWorld,h.tile);
         const auto site=lake_holes::siteAt(bank,0,h.tile,pos.x,pos.y);
         const Patch fine{h.tile,1};
         if(site.clearance<soleClearance(pc) || pending.contains(fine)) {
+            walker.owed.clear();
             pressure.deferBreak();
             return;
         }
         if(!canOpen(h.tile)) {
+            // The player's break splits a coarse sheet for good: the splits last
+            // until the world changes. The crowd would leave them wherever it
+            // walked, so another actor's earned break only borrows fine tiles.
+            if(crowd) {
+                if(h.patch.size>1 && crowdSplits.request(h.tile,seconds,6.)) dirty=true;
+                walker.owed.owe(event,h.tile.x,h.tile.y,seconds,5.);
+                return;
+            }
             if(h.patch.size>1 && splitPatches.insert(h.patch).second) dirty=true;
             pressure.deferBreak();
             return;
@@ -925,13 +1042,121 @@ namespace
         {
             std::scoped_lock guard(damageMutex);
             if(open(w.damage,h.tile,when)) {
+                walker.owed.clear();
                 pressure.deferBreak();
                 return;
             }
         }
+        // The crowd's breaks take their place in this update's share of new
+        // sheets; one that finds it spent waits for the next update.
+        if(crowd && !streamed.room()) {
+            walker.owed.owe(event,h.tile.x,h.tile.y,seconds,5.);
+            return;
+        }
+        walker.owed.clear();
+        ++streamed.attempted;
         const auto* rim=lake_holes::get(bank?bank->variant:-1,0,site.bin,0);
-        if(!rim || spawn(fine,w,pc->GetWorldspace(),false,rim,Underfoot{h.id,site.bin,event,weight})!=Placement::queued)
+        if(!rim || spawn(fine,w,pc->GetWorldspace(),false,rim,Underfoot{h.id,site.bin,event,weight,pc->GetHandle()})!=Placement::queued)
             pressure.deferBreak();
+        else ++streamed.created;
+    }
+    // An actor in the water of a hole keeps it open, as the player does, so the
+    // ice never closes over it. Asked before expired damage is erased: after a
+    // wait or a fast travel the hole's time can be over with someone still in it.
+    // An NPC that falls through can be under water without ever swimming (Ckw25's
+    // test on 1.6.1170: a bandit through the ice read in water, fully submerged,
+    // never swimming), so the in-water bit counts as well as swimming.
+    void keepOccupiedOpen(RE::TESWorldSpace* world,World& w) {
+        auto* processes=RE::ProcessLists::GetSingleton();
+        if(!processes) return;
+        // How far under the water line a swimmer's feet hang at most: a giant
+        // in a hole swims 190 under it (game of 2026-12-16).
+        constexpr float surfaceReach=280.f;
+        struct InWater { Tile tile; RE::NiPoint3 at; };
+        std::vector<InWater> occupied;
+        processes->ForEachHighActor([&](RE::Actor* actor) {
+            if(!actor || actor->IsPlayerRef() || actor->GetWorldspace()!=world || actor->IsDisabled() || actor->IsDeleted() ||
+               actor->IsDead() || !actor->Get3D()) return ForEachResult::kContinue;
+            if(!actor->IsSwimming() && !actor->GetActorRuntimeData().boolBits.all(RE::Actor::BOOL_BITS::kInWater))
+                return ForEachResult::kContinue;
+            // A creature living under water (it swims and cannot walk) passes
+            // under the ice whether a hole is there or not.
+            using Flag=RE::RACE_DATA::Flag;
+            const auto* race=actor->GetRace();
+            if(race && race->data.flags.any(Flag::kSwims) && !race->data.flags.any(Flag::kWalks)) return ForEachResult::kContinue;
+            const auto pos=actor->GetPosition();
+            const Tile tile{axis(pos.x),axis(pos.y)};
+            if(w.frozen.contains(tile)) occupied.push_back({tile,pos});
+            return ForEachResult::kContinue;
+        });
+        if(occupied.empty()) return;
+        const auto id=world->GetFormID();
+        std::scoped_lock guard(damageMutex);
+        const auto when=hour();
+        for(const auto& [tile,at]:occupied) {
+            // Only someone up in the hole holds it, as the player does: on the
+            // lake side of the bank, inside the rim the hole last had (its time
+            // can be over after a wait), and at the surface, not on the bed.
+            const auto d=w.damage.find(tile);
+            if(d==w.damage.end() || !(d->second.until>0)) continue;
+            const auto* bank=lake_edges::find(id,tile);
+            const auto* rim=lake_holes::select(id,w.frozen,w.damage,tile,std::min(when,d->second.until-1e-4));
+            if((bank && !bank->covers(tile,at.x,at.y)) || !rim || !rim->inside(tile,at.x,at.y) ||
+               at.z<w.frozen.at(tile)-surfaceReach) continue;
+            if(holdOpen(w.damage,tile,when)) dirty=true;
+        }
+    }
+    // Every other actor on the ice bears down on it as the player does: its
+    // worn and held gear, its race's own weight, and a mount its rider's gear
+    // (lake_pressure::actorLoad). Walked with the player on every update; an
+    // actor that leaves the ice, the world or the high process is forgotten.
+    // Ghosts and summoned or commanded creatures weigh nothing on the ice.
+    void updateCrowd(RE::TESWorldSpace* world,Clock::time_point now) {
+        auto* processes=RE::ProcessLists::GetSingleton();
+        if(!processes || live.empty()) { walkers.clear(); lake_gear::keepOnly({}); return; }
+        const auto& frozen=worlds.at(currentWorld).frozen;
+        // The actors are listed first and stepped after the walk: a step can
+        // place or remove ice, which must not happen inside the engine's list.
+        // Those over a frozen tile, and those in the air who were already being
+        // walked (a jump or fall that crosses the shore keeps its height).
+        std::vector<RE::ActorHandle> standing;
+        processes->ForEachHighActor([&](RE::Actor* actor) {
+            if(!actor || actor->IsPlayerRef() || actor->GetWorldspace()!=world) return ForEachResult::kContinue;
+            const auto pos=actor->GetPosition();
+            if(frozen.contains({axis(pos.x),axis(pos.y)}) || (actor->IsInMidair() && walkers.contains(actor->GetFormID())))
+                standing.push_back(actor->GetHandle());
+            return ForEachResult::kContinue;
+        });
+        std::unordered_set<RE::FormID> onIce;
+        for(const auto& handle:standing) {
+            const auto held=handle.get();
+            auto* actor=held.get();
+            if(!actor || actor->IsDisabled() || actor->IsDeleted() || actor->IsDead() || !actor->Get3D() ||
+               !actor->GetCharController() || actor->IsFlying() || actor->IsInRagdollState() || actor->IsGhost() ||
+               actor->IsSummoned() || actor->IsCommandedActor()) continue;
+            // A creature wider than any hole the ice can open (a mammoth)
+            // could never fall through, so the ice bears it.
+            if(soleClearance(actor)>lake_holes::widestClearance()) continue;
+            const auto id=actor->GetFormID();
+            onIce.insert(id);
+            const auto pos=actor->GetPosition();
+            updatePressure(actor,walkers[id],pos,now,[&] {
+                const auto* race=actor->GetRace();
+                float rider=0.f;
+                if(RE::NiPointer<RE::Actor> mountedBy; actor->GetMountedBy(mountedBy) && mountedBy) {
+                    rider=lake_gear::equippedWeight(mountedBy.get());
+                    onIce.insert(mountedBy->GetFormID());
+                }
+                const auto low=actor->GetBoundMin(), high=actor->GetBoundMax();
+                const float scale=actor->GetScale();
+                const float volume=(high.x-low.x)*(high.y-low.y)*(high.z-low.z)*scale*scale*scale;
+                const float load=lake_pressure::actorLoad(lake_gear::equippedWeight(actor),race ? race->data.baseMass : 1.f,
+                    race ? static_cast<lake_pressure::Size>(race->data.raceSize.underlying()) : lake_pressure::Size::kMedium,rider,volume);
+                return std::pair{load,load};
+            });
+        }
+        std::erase_if(walkers,[&](const auto& item){ return !onIce.contains(item.first); });
+        lake_gear::keepOnly(onIce);
     }
     enum class Element { none,fire,shock };
     Element elementalEffect(const RE::EffectSetting* effect) {
@@ -1677,8 +1902,8 @@ namespace
         }
         if(!running || !tileBase || !pc || !ui || ui->GameIsPaused() ||
            ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || !pc->Get3D() || !pc->GetParentCell()) {
-            pressure.reset();
-            airborne=false;
+            you.reset();
+            walkers.clear();
             return;
         }
         auto* space=pc->GetWorldspace();
@@ -1756,6 +1981,8 @@ namespace
             }
         }
         rescueOnEntry=false;
+        keepOccupiedOpen(space,w);
+        if(crowdSplits.release(std::chrono::duration<double>(now.time_since_epoch()).count())) dirty=true;
         if(dirty || t!=previous || now>=refresh) {
             bool restart=dirty || t!=previous || nextPatch>=wanted.size();
             double when=hour();
@@ -1765,7 +1992,8 @@ namespace
                 std::erase_if(w.damage,[&](auto const& item) { const auto d=item.second; return d.until<=when && residual(d,when)<=0.f; });
                 snapshot=w.damage;
             }
-            wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
+            if(crowdSplits.empty()) wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
+            else wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,crowdSplits.with(splitPatches),frontSplits,desired);
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());
             std::erase_if(pending,[&](const auto& item) {
@@ -1775,7 +2003,11 @@ namespace
                 const bool scar=crackedBase && p.size==1 && cracked(snapshot,p.first,when);
                 const auto* edge=p.size==1?lake_edges::find(id,p.first):nullptr;
                 if(item.second.underfoot) {
-                    if(t==p.first && w.frozen.contains(t) && !open(snapshot,t,when) &&
+                    // The walker that broke it must still stand on that tile.
+                    const auto walkerRef=item.second.underfoot->actor.get();
+                    const auto at=walkerRef ? walkerRef->GetPosition() : RE::NiPoint3{};
+                    const Tile there=walkerRef ? Tile{axis(at.x),axis(at.y)} : Tile{};
+                    if(walkerRef && there==p.first && w.frozen.contains(there) && !open(snapshot,there,when) &&
                        byRef.contains(item.second.underfoot->support)) return false;
                 } else if(desired.contains(p) && rim==a.rim && scar==a.cracked && edge==a.edge) return false;
                 ++streamStats.cancelled;
@@ -1841,12 +2073,12 @@ namespace
             return true;
         });
         checkPending();
-        unsigned created=0, attempted=0;
+        streamed={};
         double when = hour();
         // Retry blocked cells on the next update, independently of failed
         // placements. Leave room for work in cells that are already loaded.
         auto revisit=std::min<std::size_t>(waitingForCell.size(),20);
-        while((revisit || nextPatch<wanted.size()) && created<10 && attempted<60 && pending.size()<48 && retiring.size()<384) {
+        while((revisit || nextPatch<wanted.size()) && streamed.room()) {
             Patch p;
             if(revisit) {
                 --revisit;
@@ -1865,14 +2097,18 @@ namespace
             auto active=live.find(p);
             const auto* edge=p.size==1?lake_edges::find(id,p.first):nullptr;
             if(active!=live.end() && active->second.cracked==scar && active->second.rim==rim && active->second.edge==edge) continue;
-            ++attempted;
+            ++streamed.attempted;
             switch(spawn(p,w,space,scar,rim)) {
-            case Placement::queued: ++created; break;
+            case Placement::queued: ++streamed.created; break;
             case Placement::busy: waitingForCell.push_back(p); break;
             case Placement::failed: retry[p]=now+std::chrono::seconds(3); break;
             }
         }
-        updatePressure(pc,pos,now);
+        updatePressure(pc,you,pos,now,[pc] {
+            const float weight=lake_gear::equippedWeight(pc);
+            return std::pair{lake_pressure::normalizedWeight(weight),weight};
+        });
+        updateCrowd(space,now);
         updateShore(space,now);
         lake_paths::sync(space,{[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
             const Tile at{axis(x),axis(y)};

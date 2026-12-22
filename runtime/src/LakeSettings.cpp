@@ -24,6 +24,7 @@ namespace {
         Appearance vanilla{vanillaBrightness}, snowrim{snowrimBrightness};
         float freezeTime{100}, thawTime{100};
         int winterStart{12}, springStart{3}; // The INI uses months 1 to 12.
+        float danger{100};
     };
     constexpr std::array<int, 4> winterMonths{10,11,12,1}, springMonths{2,3,4,5};
     constexpr auto winterNames = "Frostfall (October)\0Sun's Dusk (November)\0Evening Star (December)\0Morning Star (January)\0";
@@ -65,11 +66,12 @@ namespace {
         controls.thawTime=number(path,L"Timing",L"ThawDurationPercent",controls.thawTime,25,400);
         controls.winterStart=readMonth(path,L"WinterStartMonth",controls.winterStart,winterMonths);
         controls.springStart=readMonth(path,L"SpringStartMonth",controls.springStart,springMonths);
+        controls.danger=number(path,L"Ice",L"DangerPercent",controls.danger,0,300);
     }
     void publish() {
         const auto& a=snowrim ? controls.snowrim : controls.vanilla;
         const Tuning next{a.brightness/100,a.red/100,a.green/100,a.blue/100,
-            100/controls.freezeTime,100/controls.thawTime,controls.winterStart-1,controls.springStart-1};
+            100/controls.freezeTime,100/controls.thawTime,controls.winterStart-1,controls.springStart-1,controls.danger/100};
         std::scoped_lock lock(stateMutex);
         const bool visual=next.brightness!=current.brightness || next.red!=current.red ||
             next.green!=current.green || next.blue!=current.blue;
@@ -91,6 +93,7 @@ namespace {
         writeAppearance(f,"SnowrimIce",controls.snowrim);
         f<<"[Timing]\nFreezeDurationPercent="<<controls.freezeTime<<"\nThawDurationPercent="<<controls.thawTime
             <<"\nWinterStartMonth="<<controls.winterStart<<"\nSpringStartMonth="<<controls.springStart<<"\n";
+        f<<"\n[Ice]\nDangerPercent="<<controls.danger<<"\n";
         f.close();
         if (f && MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return true;
         std::error_code ignored;
@@ -112,7 +115,7 @@ namespace {
         if (menu.button("Save settings",{})) {
             status=saveControls()?Status::saved:Status::error;
             if (status==Status::saved)
-                spdlog::info("Saved {} ice appearance and seasonal timing settings",snowrim?"Snowrim":"vanilla");
+                spdlog::info("Saved {} ice appearance, seasonal timing and ice danger settings",snowrim?"Snowrim":"vanilla");
             else spdlog::warn("Could not save FrozenLakes.user.ini");
         }
         if (status==Status::preview) menu.text("Preview active. Save to keep your settings.",nullptr);
@@ -146,6 +149,15 @@ namespace {
         }
         footer(edit);
     }
+    void __stdcall dangerPage() {
+        menu.text("How readily the ice gives way under weight: yours and every other actor's.",nullptr);
+        menu.text("Shock still cracks the ice. Fire and strikes can still break it. A horse or a bear is longer than any hole and never breaks it.",nullptr);
+        bool edit=menu.slider("Ice danger",&controls.danger,0,300,"%.0f%%",0);
+        // A typed value is held to the slider's range, as the INI is.
+        controls.danger=std::isfinite(controls.danger) ? std::clamp(controls.danger,0.f,300.f) : 100.f;
+        if (menu.button("Restore danger default",{})) { controls.danger=100; edit=true; }
+        footer(edit);
+    }
     template<class F> bool bind(HMODULE module,const char* name,F& out) {
         out=reinterpret_cast<F>(GetProcAddress(module,name)); return out!=nullptr;
     }
@@ -163,7 +175,8 @@ void init() {
             bind(module,"igSliderFloat",menu.slider) && bind(module,"igCombo_Str",menu.combo) && bind(module,"igButton",menu.button)) {
             menu.add("Frozen Lakes/Ice appearance",appearancePage);
             menu.add("Frozen Lakes/Freeze and thaw",seasonsPage);
-            spdlog::info("Registered Frozen Lakes appearance and timing pages in SKSE Menu Framework");
+            menu.add("Frozen Lakes/Ice danger",dangerPage);
+            spdlog::info("Registered Frozen Lakes appearance, timing and ice danger pages in SKSE Menu Framework");
         } else spdlog::warn("SKSE Menu Framework did not expose the expected widgets; using INI settings");
     }
 }

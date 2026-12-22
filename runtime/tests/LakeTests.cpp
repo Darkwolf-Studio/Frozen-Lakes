@@ -105,6 +105,13 @@ int main() {
     const std::vector<PlanarPoint> square{{-.25f,-.25f},{.25f,-.25f},{.25f,.25f},{-.25f,.25f}};
     if(std::abs(contourClearance(square,{0,0})-80.f)>.001f ||
        std::abs(contourClearance(square,{.2625f,0})+4.f)>.001f) return 44;
+    // An aperture off the tile's middle, as the corner bins are: the bound
+    // finds its clearance and never falls under the true one.
+    const std::vector<PlanarPoint> corner{{-.4f,-.4f},{-.1f,-.4f},{-.1f,-.1f},{-.4f,-.1f}};
+    const float cornerTrue=contourClearance(corner,{-.25f,-.25f});
+    if(std::abs(cornerTrue-48.f)>.01f || clearanceBound(corner)<cornerTrue ||
+       clearanceBound(corner)>cornerTrue+spacing*std::sqrt(.5f)/32+.01f) return 104;
+    if(clearanceBound({{0,0},{1,0}})>-1e30f) return 105;
     // A baked Ilinalta chunk (-112,-176) takes 29 clipped draws when a
     // single tile transfers to walkable ice. Exercise the six-draw timer budget.
     using Handoff=distant_ice::ChunkHandoff<int,int>;

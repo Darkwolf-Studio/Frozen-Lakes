@@ -280,7 +280,7 @@ def source_files(source):
         "runtime/Data/SKSE/Plugins": ("FrozenWater.ini",),
         "runtime/Data/SKSE/Plugins/FrozenWater": ICE_FILES,
         "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IceDataTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",
-                          "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp", "PathTests.cpp"),
+                          "MeleeSweepTests.cpp", "MillTests.cpp", "ShoreTests.cpp", "StreamingTests.cpp", "PressureTests.cpp", "RuntimeTests.cpp", "SeasonTests.cpp", "PathTests.cpp", "WeightTests.cpp"),
     }
     for directory, names in modules.items():
         for name in names:

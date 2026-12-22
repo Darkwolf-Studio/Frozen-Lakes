@@ -90,6 +90,18 @@ namespace Lake
         return (insideContour(polygon,point.x,point.y)?1.f:-1.f)*std::sqrt(nearest)*spacing;
     }
 
+    // No point of the tile, which apertures centre on, has more clearance than
+    // this: the best of a grid over it, plus half a grid cell's diagonal, as
+    // the clearance changes by no more than the distance moved.
+    inline float clearanceBound(const std::vector<PlanarPoint>& aperture,int steps=32) {
+        if(aperture.size()<3 || steps<1) return -std::numeric_limits<float>::infinity();
+        float best=-std::numeric_limits<float>::infinity();
+        for(int i=0;i<=steps;++i)
+            for(int j=0;j<=steps;++j)
+                best=std::max(best,contourClearance(aperture,{-.5f+float(i)/steps,-.5f+float(j)/steps}));
+        return best+spacing*std::sqrt(.5f)/steps;
+    }
+
     // The stock Flames projectile can touch several places on its way out.
     // A melt requires repeated contacts within the same spot, even across a tile seam.
     template<class Contact> struct FlameFootprint {
@@ -182,6 +194,15 @@ namespace Lake
     inline bool open(const DamageMap& states, Tile t, double hour) {
         const auto i = states.find(t);
         return i != states.end() && i->second.until > hour;
+    }
+    // Someone in the water of a hole keeps it from closing over them. Asked
+    // before expired damage is erased, so a hole whose time ran out during a
+    // wait or a fast travel still opens again for whoever is in it.
+    inline bool holdOpen(DamageMap& states, Tile t, double hour) {
+        const auto i=states.find(t);
+        if(i==states.end() || !(i->second.until>0) || i->second.until>=hour+.10) return false;
+        i->second.until=hour+.20;
+        return true;
     }
     // Animation, projectile, and direct-hit events can report one impact more
     // than once. Keep the strongest confirmed force within the debounce window.
@@ -285,6 +306,32 @@ namespace Lake
         }
         return true;
     }
+    // An actor far from the player stands on a coarse sheet, which cannot open
+    // one tile. Its earned break asks for fine tiles there for a while; the
+    // sheets join again once nothing renews the request. A few at a time, so
+    // a crowd cannot leave the lake in pieces.
+    class BorrowedSplits {
+    public:
+        static constexpr std::size_t most=4;
+        bool request(Tile tile,double now,double hold) {
+            const auto found=until.find(tile);
+            if(found==until.end() && until.size()>=most) return false;
+            const bool added=found==until.end();
+            until[tile]=now+hold;
+            return added;
+        }
+        // True when a request ended and the cover should be planned again.
+        bool release(double now) { return std::erase_if(until,[&](const auto& row){return row.second<=now;})>0; }
+        void clear() { until.clear(); }
+        bool empty() const { return until.empty(); }
+        Splits with(Splits splits) const {
+            for(const auto& [tile,end]:until) for(int span : {2,4,8})
+                splits.insert({{floor_multiple(tile.x,span),floor_multiple(tile.y,span)},span});
+            return splits;
+        }
+    private:
+        std::unordered_map<Tile,double,TileHash> until;
+    };
     inline int distance_to(Patch p, Tile player) {
         int dx = std::max({0, p.first.x - player.x, player.x - (p.first.x + p.size - 1)});
         int dy = std::max({0, p.first.y - player.y, player.y - (p.first.y + p.size - 1)});
