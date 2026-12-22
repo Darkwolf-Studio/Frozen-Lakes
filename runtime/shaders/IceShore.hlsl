@@ -47,13 +47,17 @@ cbuffer FrozenWaterShore : register(b8)
 float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
 float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
 
-#include "FrozenWater/Ice.hlsli"
+#define ICE_SUN_DIRECTION normalize(DirLightDirection)
+#define ICE_WORKING_COLOR(color) (color)
+#define ICE_GROUND_SNOW_COLOR(ground, kind) ToLinear(ground)
+#include "FrozenWater/WaterIce.hlsli"
 #include "FrozenWater/ShoreIce.hlsli"
 
 static const float NoWater = -1e9;
 static const uint InputShadowMask = 64;
 static const uint InputEnb = 1024;
 Texture2D<float4> ShadowMaskTex : register(t14);
+#include "FrozenWater/LakeSnow.hlsli"
 
 struct PS_INPUT
 {
@@ -80,6 +84,8 @@ struct PS_INPUT
 float4 main(PS_INPUT input) : SV_Target0
 {
     const float3 world = input.WorldPosition.xyz + FrameCamera.xyz;
+    const float2 uvDx = ddx(input.WorldPosition.xy) / FrozenWater::GroundSnowTile;
+    const float2 uvDy = ddy(input.WorldPosition.xy) / FrozenWater::GroundSnowTile;
     const int2 cell = int2(floor(world.xy / 4096.0 - ShoreHeights[6].yz + 2.0));
     clip(min(min(cell.x, cell.y), 4 - max(cell.x, cell.y)));
     const uint index = cell.x + cell.y * 5;
@@ -102,18 +108,9 @@ float4 main(PS_INPUT input) : SV_Target0
         shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
     // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
     const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55));
-    // A shaded drift still receives light scattered off the surrounding ice.
-    const float diffuse = lerp(0.16, 1.0, shadow);
-    const float3 light = sky + sun * diffuse * saturate(dot(normal, normalize(DirLightDirection)));
-    float3 snow = ToGamma(FrozenWater::ShoreSnow * grain * light);
-    if (!(FrameInputs & InputEnb))
-    {
-        // Lift shaded daylight snow clear of blue ice. Leave deep night tones alone
-        // and roll off bright sun before vanilla bloom, preserving the hue.
-        const float peak = max(snow.r, max(snow.g, snow.b));
-        const float lift = 1.0 + 0.48 * smoothstep(0.12, 0.39, peak);
-        const float x = lift * peak / 0.95;
-        snow *= lift * rsqrt(sqrt(1.0 + x * x * x * x));
-    }
-    return float4(max(lerp(snow, input.FogParam.rgb, input.FogParam.w), 0.0), collar * 0.90);
+    float3 ground = 0.0;
+    [branch] if (FrozenWaterGroundSnowKind != 0)
+        ground = FrozenWater::SampleGroundSnow(frac(world.xy / FrozenWater::GroundSnowTile), uvDx, uvDy);
+    const float3 snow = LakeSnowGamma(ground, grain, sky, sun, saturate(dot(normal, normalize(DirLightDirection))), shadow, 0.0);
+    return float4(max(lerp(snow, input.FogParam.rgb, input.FogParam.w), 0.0), collar * 0.98);
 }

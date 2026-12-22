@@ -78,6 +78,7 @@ float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
 float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
 
 #include "FrozenWater/LakeIce.hlsli"
+#include "FrozenWater/LakeSnow.hlsli"
 
 struct PS_INPUT
 {
@@ -166,9 +167,8 @@ PS_OUTPUT main(PS_INPUT input)
     const float3 match = pow(sunGamma + skyGamma, 2.2) / max(pow(sunGamma, 2.2) + pow(skyGamma, 2.2), 1e-6);
     const float3 sun = pow(sunGamma, 2.2) * match * ICE_SCATTER;
     const float3 sky = pow(skyGamma, 2.2) * match * ICE_SCATTER;
-    const float3 snow = FrozenWaterGroundSnowKind != 0 ? ToLinear(ice.snowTexel) * FrozenWater::SnowTint : ice.snowColor;
     const float3 tint = ToLinear(FrameTint);
-    const float3 base = lerp(ice.color * tint, snow, ice.snow);
+    const float3 base = ice.color * tint;
     float4 shadowMask = 1.0;
     [branch] if (FrameInputs & InputShadowMask)
         shadowMask = ShadowMaskTex.Load(int3(input.Position.xy, 0));
@@ -189,6 +189,11 @@ PS_OUTPUT main(PS_INPUT input)
         points += ToLinear(PointLightColor[light].rgb * (1.0 - reach * reach)) * saturate(dot(ice.normal, normalize(toLight))) * shadow;
     }
     float3 color = base * (sky + sun * sunCos * shadowMask.x + points);
+    [branch] if (ice.snow > 0.0)
+    {
+        const float3 snow = LakeSnowGamma(ice.snowTexel, 1.0, sky, sun, sunCos, shadowMask.x, points);
+        color = lerp(color, ToLinear(snow), ice.snow);
+    }
     // The sun's glint and the sky's sheen on the clear ice, none on snow
     const float3 halfVector = normalize(sunDirection - view);
     // The sun's glint widened by how fast the normal turns across the pixel, so it never breaks into single bright pixels
