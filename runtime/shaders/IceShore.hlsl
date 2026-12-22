@@ -107,7 +107,13 @@ float4 main(PS_INPUT input) : SV_Target0
         vertexNormal = normalize(mul((float3x3)CameraViewInverse, float3(input.ViewTBN0.z, input.ViewTBN1.z, input.ViewTBN2.z)));
         collar = FrozenWater::GetShoreIce(world.xy, above, vertexNormal, snowNormal, grain);
     }
-    clip(collar - 0.004);
+    // All gradients are available above. Exit before the drift textures and
+    // lighting for terrain that the snow does not reach.
+    [branch] if (collar < 0.004)
+    {
+        discard;
+        return 0.0;
+    }
 
     const float3 sunGamma = max(DirLightColor, 0.0);
     const float3 skyGamma = max(mul(DirectionalAmbient, float4(0.0, 0.0, 1.0, 1.0)), 0.0);

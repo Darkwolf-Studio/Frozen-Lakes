@@ -128,10 +128,18 @@ namespace FrozenWater
 	};
 
 	// Integer hash by Dave Hoskins, MIT: https://www.shadertoy.com/view/XdGfRR
-	float3 Hash(int2 cell)
+	// Each column and row shares its product. uint wrap also holds for
+	// negative cells. Order is (0,0), (1,0), (0,1), (1,1).
+	uint4 CornerHashes(int2 cell)
 	{
-		uint2 q = uint2(cell) * uint2(1597334673u, 3812015801u);
-		uint n = (q.x ^ q.y) * 1597334673u;
+		const uint2 scale = uint2(1597334673u, 3812015801u);
+		const uint2 q = uint2(cell) * scale;
+		const uint2 next = q + scale;
+		return (uint4(q.x, next.x, q.x, next.x) ^ uint4(q.y, q.y, next.y, next.y)) * 1597334673u;
+	}
+
+	float3 UnpackHash(uint n)
+	{
 		return float3(n & 0x7ffu, (n >> 11) & 0x7ffu, n >> 22) * float3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
 	}
 
@@ -141,7 +149,8 @@ namespace FrozenWater
 		const int2 cell = int2(floor(position));
 		const float2 inside = position - cell;
 		const float2 weight = inside * inside * (3.0 - 2.0 * inside);
-		return lerp(lerp(Hash(cell).x, Hash(cell + int2(1, 0)).x, weight.x), lerp(Hash(cell + int2(0, 1)).x, Hash(cell + 1).x, weight.x), weight.y);
+		const float4 h = float4(CornerHashes(cell) & 0x7ffu) * (1.0 / 2047.0);
+		return lerp(lerp(h.x, h.y, weight.x), lerp(h.z, h.w, weight.x), weight.y);
 	}
 
 	// Distance to the border between two points after Inigo Quilez: https://iquilezles.org/articles/voronoilines/
@@ -151,7 +160,8 @@ namespace FrozenWater
 		float2 place = position / PlateSize - 0.5;
 		int2 cell = int2(floor(place));
 		float2 inside = place - cell + 0.5;
-		float3 random00 = Hash(cell), random10 = Hash(cell + int2(1, 0)), random01 = Hash(cell + int2(0, 1)), random11 = Hash(cell + 1);
+		const uint4 h = CornerHashes(cell);
+		float3 random00 = UnpackHash(h.x), random10 = UnpackHash(h.y), random01 = UnpackHash(h.z), random11 = UnpackHash(h.w);
 		float4 toX = 0.22 + 0.56 * float4(random00.x, random10.x, random01.x, random11.x) + float4(0, 1, 0, 1) - inside.x;
 		float4 toY = 0.22 + 0.56 * float4(random00.y, random10.y, random01.y, random11.y) + float4(0, 0, 1, 1) - inside.y;
 		float4 square = toX * toX + toY * toY;
@@ -245,10 +255,16 @@ namespace FrozenWater
 
 		float4 skin = skinTex.SampleGrad(noiseSampler, uv, uvDx, uvDy);
 		float2 broadUv = mul(turn, uv) * 0.137;
+#if defined(ICE_LAKE_SHEET)
+		// Lake pieces supply their own broken edges. With full cover, no
+		// lead or floes and UNORM skin, margin >= 0.25, beyond EdgeReach.
+		surface.cover = 1.0;
+#else
 		float4 broad = skinTex.SampleLevel(noiseSampler, broadUv, skinLod - 2.87);
 
 		// A place is sheet or floes, never half of each
 		state.floes = saturate((state.floes * 1.5 - 0.25 - broad.z - state.shore * 1.5) * 24.0);
+#endif
 
 		[branch] if (state.snow + state.shore > 0.0)
 		{
@@ -263,6 +279,7 @@ namespace FrozenWater
 		float2 slope = (skin.xy * 2.0 - 1.0) * SlopeRange;
 		float cosView = saturate(-view.z);
 		slope *= 0.26 * saturate(cosView * 9.0);
+#if !defined(ICE_LAKE_SHEET)
 		const float2 airDrift = view.xy * min(rcp(cosView + 1e-3), MaxAirDrift);
 		// The bank freezes first, the middle of a current last
 		const float closing = state.cover * 1.5 - 0.25 + state.shore * 1.2 - 0.8 * state.lead * (1.0 - smoothstep(0.35, 0.80, state.thickness));
@@ -311,6 +328,7 @@ namespace FrozenWater
 			surface.snow = max(surface.snow, state.floes * max(disc, standing));
 			slope *= lerp(1.0, 0.15, surface.slush);
 		}
+#endif
 		surface.normal = normalize(float3(-slope, 1.0));
 
 		[branch] if (surface.snow > 0.0)
@@ -329,6 +347,9 @@ namespace FrozenWater
 		surface.fresnel = Schlick(saturate(dot(surface.normal, -view)));
 		[branch] if (surface.snow < 0.998)
 		{
+#if defined(ICE_LAKE_SHEET)
+			float4 broad = skinTex.SampleLevel(noiseSampler, broadUv, skinLod - 2.87);
+#endif
 			surface.whiteIce += smoothstep(0.84 - 0.50 * state.white, 0.96 - 0.40 * state.white, broad.w * 0.62 + skin.w * 0.38 + state.shore * 0.70);
 			surface.whiteIce = saturate(surface.whiteIce);
 			float low = 1.0 - (broad.w * 0.60 + broad.z * 0.25 + skin.w * 0.15);

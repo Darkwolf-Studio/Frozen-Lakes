@@ -68,6 +68,7 @@ namespace
     ID3D11Device* gDevice = nullptr;
     ID3D11DeviceContext* gContext = nullptr;
     std::array<ID3D11PixelShader*, 2> gPieceShaders{};
+    std::array<ID3D11PixelShader*, 2> gOpaquePieceShaders{};
     std::array<ID3D11PixelShader*, 2> gShoreShaders{};
     std::array<ID3D11ShaderResourceView*, 5> gFields{};
     ID3D11Texture2D* gState = nullptr;
@@ -83,7 +84,8 @@ namespace
     std::unordered_map<ID3D11DepthStencilState*, ID3D11DepthStencilState*> gDepthStates;
     RE::NiPointer<RE::NiTexture> gGroundSnow;
 
-    bool gReady = false;
+    bool gHooksInstalled = false;
+    std::atomic_bool gReady{ false };
     bool gStateChanged = true;
     bool gInterior = false;
     std::uint64_t gLastFrame = 0;
@@ -666,7 +668,11 @@ namespace
         if (!PreparePiece(a_pass))
             return;
         gSwapped.emplace();
-        BindIce(gPieceShaders[gPieceSpecular ? 1 : 0], gFieldBuffer, gStateView, gHaveBehind);
+        // An alpha-tested hole must discard before depth is written. Only
+        // opaque replay draws can use the early depth permutation.
+        const auto index = gPieceSpecular ? 1 : 0;
+        auto* shader = !gPieceAlphaTest && gOpaquePieceShaders[index] ? gOpaquePieceShaders[index] : gPieceShaders[index];
+        BindIce(shader, gFieldBuffer, gStateView, gHaveBehind);
     }
 
     // A piece of land near frozen water: its collar of snow, blended over the land just drawn
@@ -682,6 +688,8 @@ namespace
         static bool thunk(RE::BSShader* a_shader, std::uint32_t a_technique)
         {
             const bool result = func(a_shader, a_technique);
+            if (!gReady.load(std::memory_order_acquire))
+                return result;
             gLightingDescriptor = a_technique - kLightingTechniqueStart;
             return result;
         }
@@ -693,6 +701,8 @@ namespace
         static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
         {
             func(a_shader, a_pass, a_flags);
+            if (!gReady.load(std::memory_order_acquire))
+                return;
             gPiecePass = nullptr;
             gShorePass = nullptr;
             constexpr std::uint32_t specular = 0x200, rimLighting = 0x800, ambientSpecular = 0x20000;
@@ -700,7 +710,7 @@ namespace
             constexpr std::uint32_t shadowMask = 0x4000;
             // The landscape (techniques 8 and 19) within the collar's reach of frozen water: the vertex outputs IceShore.hlsl reads
             const std::uint32_t lightingTechnique = (gLightingDescriptor >> 24) & 0x3F;
-            if (gReady && a_pass && a_pass->geometry && (lightingTechnique == 8 || lightingTechnique == 19)) {
+            if (a_pass && a_pass->geometry && (lightingTechnique == 8 || lightingTechnique == 19)) {
                 UpdateFrame();
                 const auto& bound = a_pass->geometry->worldBound;
                 if (gShoreBounds.Intersects(bound.center.x, bound.center.y, bound.center.z, bound.radius)) {
@@ -712,7 +722,7 @@ namespace
             }
             // Only the plain technique of an unskinned shape: the vertex outputs IcePiece.hlsl reads
             constexpr std::uint32_t skinned = 0x2, modelSpaceNormals = 0x4, projectedUV = 0x8000, worldMap = 0x40000, technique = 0x3F000000;
-            if (!gReady || !a_pass || !a_pass->geometry || (gLightingDescriptor & (skinned | modelSpaceNormals | projectedUV | worldMap | technique)))
+            if (!a_pass || !a_pass->geometry || (gLightingDescriptor & (skinned | modelSpaceNormals | projectedUV | worldMap | technique)))
                 return;
             gPiece = PieceOf(a_pass);
             if (gPiece == Piece::None)
@@ -744,6 +754,8 @@ namespace
     {
         static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
         {
+            if (!gReady.load(std::memory_order_acquire))
+                return func(a_shader, a_pass, a_flags);
             gSwapped.reset();
             if (gPiecePass && gPiecePass == a_pass)
                 DrawPiece(a_pass);
@@ -905,6 +917,8 @@ namespace
     {
         static void thunk(bool a_first, bool a_second)
         {
+            if (!gReady.load(std::memory_order_acquire))
+                return func(a_first, a_second);
             gPhase = Phase::kDepth;
             func(a_first, a_second);
             gPhase = Phase::kNone;
@@ -916,6 +930,8 @@ namespace
     {
         static void thunk(bool a_first)
         {
+            if (!gReady.load(std::memory_order_acquire))
+                return func(a_first);
             gHeld.clear();
             gPhase = Phase::kWorld;
             func(a_first);
@@ -996,6 +1012,8 @@ namespace
         bool ok = true;
         ok &= (gPieceShaders[0] = LoadShader(folder / "IcePiece.cso")) != nullptr;
         ok &= (gPieceShaders[1] = LoadShader(folder / "IcePiece Spec.cso")) != nullptr;
+        gOpaquePieceShaders[0] = LoadShader(folder / "IcePiece Opaque.cso");
+        gOpaquePieceShaders[1] = LoadShader(folder / "IcePiece Opaque Spec.cso");
         ok &= (gShoreShaders[0] = LoadShader(folder / "IceShore.cso")) != nullptr;
         ok &= (gShoreShaders[1] = LoadShader(folder / "IceShore Spec.cso")) != nullptr;
         for (std::size_t i = 0; i < fields.size(); ++i)
@@ -1053,8 +1071,26 @@ void Ice::SetTint(float a_red, float a_green, float a_blue)
     gTint[2].store(a_blue, std::memory_order_relaxed);
 }
 
+void Ice::InstallHooks()
+{
+    // The loading menu already submits shadow passes during data load.
+    // Finish all call-site changes before Skyrim starts those jobs.
+    if (gHooksInstalled)
+        return;
+    REL::Relocation<std::uintptr_t> lighting{ RE::VTABLE_BSLightingShader[0] };
+    LightingSetupTechnique::func = lighting.write_vfunc(0x2, LightingSetupTechnique::thunk);
+    LightingSetupGeometry::func = lighting.write_vfunc(0x6, LightingSetupGeometry::thunk);
+    LightingRestoreGeometry::func = lighting.write_vfunc(0x7, LightingRestoreGeometry::thunk);
+    InstallHold();
+    gHooksInstalled = true;
+}
+
 void Ice::Install()
 {
+    if (!gHooksInstalled) {
+        SKSE::log::warn("Skipped early ice initialization. Leaving the renderer unchanged.");
+        return;
+    }
     const auto d3d = GetModuleHandleW(L"d3d11.dll");
     gEnb = d3d && GetProcAddress(d3d, "ENBGetSDKVersion");
     if (gEnb)
@@ -1077,11 +1113,6 @@ void Ice::Install()
     const IceMap::Texel open{};
     static_cast<void>(UploadStates({ &open, 1 }, 1));
 
-    REL::Relocation<std::uintptr_t> lighting{ RE::VTABLE_BSLightingShader[0] };
-    LightingSetupTechnique::func = lighting.write_vfunc(0x2, LightingSetupTechnique::thunk);
-    LightingSetupGeometry::func = lighting.write_vfunc(0x6, LightingSetupGeometry::thunk);
-    LightingRestoreGeometry::func = lighting.write_vfunc(0x7, LightingRestoreGeometry::thunk);
-    InstallHold();
-    gReady = true;
+    gReady.store(true, std::memory_order_release);
     SKSE::log::info("the ice is drawn on Frozen Lakes' pieces");
 }

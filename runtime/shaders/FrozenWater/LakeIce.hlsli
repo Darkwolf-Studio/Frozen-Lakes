@@ -72,29 +72,34 @@ namespace FrozenWater
 		return saturate(max(ray, ring * 0.8)) * fade;
 	}
 
-	// cameraRelative: the pixel's world position less the camera's; view: from the eye to the surface; worldNormal: the piece's own normal;
-	// behindPath: metres of water the view crosses under the piece to the bed
-	LakeIce GetLakeIce(float3 cameraRelative, float3 view, float3 worldNormal, uint eyeIndex, float behindPath)
+	// Evaluate snow coverage and relief before the caller decides whether it needs a bed depth.
+	Surface SampleLakeSheet(float3 cameraRelative, float3 view, uint eyeIndex, out float2 newIce)
 	{
 		float2 worldPosition = cameraRelative.xy + ICE_CAMERA_POSITION(eyeIndex).xy;
 		float2 position = worldPosition / UnitsPerMetre;
 		const float2 positionDx = ddx(position), positionDy = ddy(position);
 		float2 across = float2(length(positionDx), length(positionDy));
-		const float2 snowUv = frac(worldPosition / GroundSnowTile);
-		const float2 snowUvDx = ddx(cameraRelative.xy) / GroundSnowTile, snowUvDy = ddy(cameraRelative.xy) / GroundSnowTile;
 
 		State state = LoadState(worldPosition);
 		state.cover = 1.0;
 		state.thickness = max(state.thickness, LakeIceThinnest);
 		state.floes = 0.0;
 		state.wet *= 0.5;
-		float2 newIce = 0.0;
+		newIce = 0.0;
 		[unroll] for (uint hole = 1; hole <= 4; ++hole)
 			newIce = max(newIce, NewIce(worldPosition, ICE_PIECE_DATA(hole)));
 		state.thickness = lerp(state.thickness, NewIceThickness, newIce.x);
 		state.white *= 1.0 - newIce.x;
 		state.snow *= 1.0 - newIce.x;
-		Surface surface = Evaluate(position, positionDx, positionDy, view, min(across.x, across.y), ICE_SUN_DIRECTION.xy, state, FrozenWaterCracks, FrozenWaterBubbles, FrozenWaterSkin, FrozenWaterFloes, FrozenWaterDrift, FrozenWaterSampler, FrozenWaterSampler);
+		return Evaluate(position, positionDx, positionDy, view, min(across.x, across.y), ICE_SUN_DIRECTION.xy, state, FrozenWaterCracks, FrozenWaterBubbles, FrozenWaterSkin, FrozenWaterFloes, FrozenWaterDrift, FrozenWaterSampler, FrozenWaterSampler);
+	}
+
+	// behindPath is the distance through water in metres. Derivatives here need the full quad.
+	LakeIce FinishLakeSheet(float3 cameraRelative, float3 view, float3 worldNormal, uint eyeIndex, float behindPath, Surface surface, float2 newIce)
+	{
+		float2 worldPosition = cameraRelative.xy + ICE_CAMERA_POSITION(eyeIndex).xy;
+		const float2 snowUv = frac(worldPosition / GroundSnowTile);
+		const float2 snowUvDx = ddx(cameraRelative.xy) / GroundSnowTile, snowUvDy = ddy(cameraRelative.xy) / GroundSnowTile;
 
 		// The old cracks and deep bubbles end at the break. Slush is lit with the ice
 		// beneath it and only clouds a small part of the light coming through.
@@ -142,6 +147,13 @@ namespace FrozenWater
 		ice.through = SheetTransmission * seen * exp(-surface.absorption * behindPath * max(-view.z, 0.15)) * surface.interior.transmittance *
 		              (1.0 - surface.whiteIce * 0.90) * (1.0 - surface.seam) * (1.0 - hit * 0.85) * ice.up * (1.0 - ice.snow);
 		return ice;
+	}
+
+	LakeIce GetLakeIce(float3 cameraRelative, float3 view, float3 worldNormal, uint eyeIndex, float behindPath)
+	{
+		float2 newIce;
+		Surface surface = SampleLakeSheet(cameraRelative, view, eyeIndex, newIce);
+		return FinishLakeSheet(cameraRelative, view, worldNormal, eyeIndex, behindPath, surface, newIce);
 	}
 
 	// A piece whose bed is out of reach, seen as over LakeBehindPath of dark water

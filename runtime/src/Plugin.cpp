@@ -2332,15 +2332,24 @@ namespace
         // Preserve that surface until the lake leaves view.
         legacyExterior=previousFormat && !hasSeasons;
     }
+    bool otherLakeRuntime() {
+        // GetPluginInfo was appended to the SKSE interface in 2.0.18.
+        const bool canQueryPluginInfo=loader->SKSEVersion()>=REL::Version(2,0,18,0).pack();
+        return GetModuleHandleW(L"SnowrimLakes.dll") || GetModuleHandleW(L"IceNG.dll") ||
+               (canQueryPluginInfo && (loader->GetPluginInfo("Snowrim Lakes") || loader->GetPluginInfo("Ice NG")));
+    }
     void message(SKSE::MessagingInterface::Message* m) {
         using MI=SKSE::MessagingInterface;
+#ifdef FROZEN_LAKES_ICE_SHADER
+        if(m->type==MI::kPostPostLoad) {
+            if(!otherLakeRuntime() && !GetModuleHandleW(L"CommunityShaders.dll")) Ice::InstallHooks();
+            return;
+        }
+#endif
         if(m->type!=MI::kDataLoaded && !ownsSurfaces) return;
         switch(m->type) {
         case MI::kDataLoaded: {
-            // GetPluginInfo was appended to the SKSE interface in 2.0.18.
-            const bool canQueryPluginInfo=loader->SKSEVersion()>=REL::Version(2,0,18,0).pack();
-            if(GetModuleHandleW(L"SnowrimLakes.dll") || GetModuleHandleW(L"IceNG.dll") ||
-               (canQueryPluginInfo && (loader->GetPluginInfo("Snowrim Lakes") || loader->GetPluginInfo("Ice NG")))) {
+            if(otherLakeRuntime()) {
                 spdlog::info("Another installed lake runtime owns ice in this session; Frozen Lakes is inactive.");
                 return;
             }

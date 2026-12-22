@@ -39,7 +39,10 @@ namespace Ice
         { "fFloes", &Settings::floes, 0.0f, 1.0f, "Pancake ice", "Ice broken into pancakes by waves" },
     } };
 
-    /** @brief Reads the settings and the water records, loads the textures and shaders, and hooks the Lighting shader. Main thread, at data load. */
+    /** @brief Install forwarding hooks before the loading screen starts rendering. */
+    void InstallHooks();
+
+    /** @brief Load the data and publish the renderer once resources are ready. */
     void Install();
 
     /** @brief The host's own colour for its ice (1 each: none), laid over the clear and white ice of its pieces. */

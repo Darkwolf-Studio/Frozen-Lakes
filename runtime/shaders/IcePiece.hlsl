@@ -72,6 +72,7 @@ cbuffer FrozenWaterPiece : register(b10)
 #define ICE_WORKING_COLOR(color) (color)
 #define ICE_GROUND_SNOW_COLOR(ground, kind) ToLinear(ground)
 #define ICE_PIECE_DATA(index) PieceData[index]
+#define ICE_LAKE_SHEET
 #define ICE_FIXED_PLATES ((FrameInputs & InputEnb) != 0)
 
 float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
@@ -115,10 +116,15 @@ float4 PackNormal(float3 viewNormal)
     return float4(viewNormal.xy / scale + 0.5, 0.0, 0.0);
 }
 
+#if defined(OPAQUE)
+[earlydepthstencil]
+#endif
 PS_OUTPUT main(PS_INPUT input)
 {
+#if !defined(OPAQUE)
     [branch] if (FrameInputs & InputAlphaTest)
         clip(DiffuseTex.Sample(DiffuseSampler, input.TexCoord0).a * MaterialData.z * input.Color.a - AlphaTestRef.x);
+#endif
 
     const float3 cameraRelative = input.WorldPosition.xyz;
     const float2 snowDx = ddx(cameraRelative.xy), snowDy = ddy(cameraRelative.xy);
@@ -132,10 +138,15 @@ PS_OUTPUT main(PS_INPUT input)
     // game's own vertex shader writes, and a shader standing in for it (ENB's) may not, so a top face would read as a wall at single pixels
     float3 worldNormal = normalize(cross(ddx(cameraRelative), ddy(cameraRelative)));
     worldNormal = dot(worldNormal, view) > 0.0 ? -worldNormal : worldNormal;
+    float2 newIce;
+    const FrozenWater::Surface sheet = FrozenWater::SampleLakeSheet(cameraRelative, view, 0, newIce);
+    // Full snow on an upward face transmits no bed light. Shadowed local
+    // lights still use the water path to attenuate their shadow channels.
+    const bool needsDepth = sheet.snow < 1.0 || worldNormal.z < 0.85 || NumLightNumShadowLight.y > 0;
     float behindPath = FrozenWater::LakeBehindPath;
     bool hasBed = false;
     const int3 pixel = int3(input.Position.xy, 0);
-    [branch] if (FrameInputs & InputBehind)
+    [branch] if ((FrameInputs & InputBehind) && needsDepth)
     {
         float depth = BehindDepth.Load(pixel);
         [branch] if (FrameInputs & InputPrepassDepth)
@@ -150,7 +161,7 @@ PS_OUTPUT main(PS_INPUT input)
         if (hasBed)
             behindPath = beyond / FrozenWater::UnitsPerMetre;
     }
-    const FrozenWater::LakeIce ice = FrozenWater::GetLakeIce(cameraRelative, view, worldNormal, 0, behindPath);
+    const FrozenWater::LakeIce ice = FrozenWater::FinishLakeSheet(cameraRelative, view, worldNormal, 0, behindPath, sheet, newIce);
     // Depth still controls light attenuation. Only filter the bed's colour
     // where some of that light can reach the eye, even through a thin edge.
     float3 behind = 0.0;
@@ -203,20 +214,21 @@ PS_OUTPUT main(PS_INPUT input)
         // A full drift is opaque. Only the uncovered fraction can transmit the bed.
         color = lerp(color, ToLinear(snow), ice.snow);
     }
-    // The sun's glint and the sky's sheen on the clear ice, none on snow
-    const float3 halfVector = normalize(sunDirection - view);
-    // The sun's glint widened by how fast the normal turns across the pixel, so it never breaks into single bright pixels
+    // Take derivatives on the whole quad, including where the drift ends.
     const float3 normalStep = fwidth(ice.normal);
-    // and never sharper than a pixel of the ice can hold: the ice's fine relief turns faster than a pixel, so a mirror-sharp lobe lands on
-    // single pixels as glitter wherever the sun stands ahead of the view (a low sun, ENB's sun path)
-    float alpha2 = saturate(max(ice.roughness * ice.roughness, 0.08) + 4.0 * dot(normalStep, normalStep));
-    alpha2 *= alpha2;
-    const float nh = saturate(dot(ice.normal, halfVector));
-    const float denominator = nh * nh * (alpha2 - 1.0) + 1.0;
-    const float lobe = alpha2 / (4.0 * 3.14159265 * denominator * denominator);
-    const float fresnel = FrozenWater::Schlick(saturate(-dot(view, ice.normal)));
-    color += (sun * 3.14159265 * min(lobe, 60.0) * sunCos * shadowMask.x * FrozenWater::Schlick(saturate(-dot(view, halfVector))) + sky * fresnel) * (1.0 - ice.snow);
-    color += behind * ice.through * tint * (1.0 - fresnel);
+    [branch] if (ice.snow < 1.0)
+    {
+        // Widen the sun's glint as the normal turns across the pixel, to keep a low sun from glittering.
+        const float3 halfVector = normalize(sunDirection - view);
+        float alpha2 = saturate(max(ice.roughness * ice.roughness, 0.08) + 4.0 * dot(normalStep, normalStep));
+        alpha2 *= alpha2;
+        const float nh = saturate(dot(ice.normal, halfVector));
+        const float denominator = nh * nh * (alpha2 - 1.0) + 1.0;
+        const float lobe = alpha2 / (4.0 * 3.14159265 * denominator * denominator);
+        const float fresnel = FrozenWater::Schlick(saturate(-dot(view, ice.normal)));
+        color += (sun * 3.14159265 * min(lobe, 60.0) * sunCos * shadowMask.x * FrozenWater::Schlick(saturate(-dot(view, halfVector))) + sky * fresnel) * (1.0 - ice.snow);
+        color += behind * ice.through * tint * (1.0 - fresnel);
+    }
 
     PS_OUTPUT output;
     // Unclamped: the game's target is HDR and the land beside the ice goes over 1 in the sun too, so the snow keeps its relief there

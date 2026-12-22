@@ -18,7 +18,7 @@ DEFAULTS = "runtime/Data/SKSE/Plugins/FrozenLakes.ini"
 ICE_DATA = "runtime/Data/SKSE/Plugins"
 ICE_SHADER_DATA = "SKSE/Plugins/FrozenWater/"
 # The ice shader loads every one of these at data load and stays off if any is missing
-ICE_FILES = ("IcePiece.cso", "IcePiece Spec.cso", "IceShore.cso", "IceShore Spec.cso", "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds")
+ICE_FILES = ("IcePiece.cso", "IcePiece Spec.cso", "IcePiece Opaque.cso", "IcePiece Opaque Spec.cso", "IceShore.cso", "IceShore Spec.cso", "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds")
 # Bytes per 4 x 4 block of the compressed formats the shader's loader reads, and per texel of the plain ones (DXGI numbers): exactly the
 # formats Dds::SizeOf in runtime/src/FrozenWater/Dds.cpp knows, so a field the runtime would refuse never ships
 DDS_BLOCK = {71: 8, 80: 8, 77: 16, 83: 16, 84: 16, 98: 16}
