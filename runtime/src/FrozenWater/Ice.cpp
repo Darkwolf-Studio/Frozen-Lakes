@@ -490,7 +490,11 @@ namespace
         ID3D11DepthStencilState* depth = nullptr;
         UINT stencil = 0;
 
-        Bindings()
+        // A replay replaces the game's pixel shader during SetupGeometry.
+        // A redraw issues a separate draw and also owns the depth state.
+        const bool replay;
+
+        explicit Bindings(bool a_replay) : replay(a_replay)
         {
             gContext->PSGetShader(&shader, instances.data(), &instanceCount);
             instanceCount = std::min<UINT>(instanceCount, D3D11_SHADER_MAX_INTERFACES);
@@ -499,7 +503,8 @@ namespace
             gContext->PSGetConstantBuffers(kShoreSlot, 3, buffers.data());
             gContext->PSGetConstantBuffers(kFrameSlot, 1, &buffers[3]);
             gContext->OMGetBlendState(&blend, factor.data(), &mask);
-            gContext->OMGetDepthStencilState(&depth, &stencil);
+            if (!replay)
+                gContext->OMGetDepthStencilState(&depth, &stencil);
         }
 
         ~Bindings()
@@ -510,7 +515,10 @@ namespace
             gContext->PSSetConstantBuffers(kShoreSlot, 3, buffers.data());
             gContext->PSSetConstantBuffers(kFrameSlot, 1, &buffers[3]);
             gContext->OMSetBlendState(blend, factor.data(), mask);
-            gContext->OMSetDepthStencilState(depth, stencil);
+            if (replay)
+                RE::BSGraphics::RendererShadowState::GetSingleton()->GetRuntimeData().stateUpdateFlags.set(RE::BSGraphics::DIRTY_ALPHA_BLEND);
+            else
+                gContext->OMSetDepthStencilState(depth, stencil);
             for (IUnknown* held : std::initializer_list<IUnknown*>{ shader, sampler, buffers[0], buffers[1], buffers[2], buffers[3], blend, depth })
                 if (held)
                     held->Release();
@@ -549,7 +557,7 @@ namespace
         const std::uint32_t indices = shape ? shape->GetTrishapeRuntimeData().triangleCount * 3u : 0u;
         if (!indices || !a_shader)
             return;
-        const Bindings saved;
+        const Bindings saved{ false };
         BindIce(a_shader, a_field, a_state, a_behind);
         gContext->OMSetBlendState(a_blend, nullptr, 0xFFFFFFFF);
         gContext->OMSetDepthStencilState(TestOnly(saved.depth), saved.stencil);
@@ -667,7 +675,13 @@ namespace
     {
         if (!PreparePiece(a_pass))
             return;
-        gSwapped.emplace();
+        gSwapped.emplace(true);
+        // A colour-only mask inherited from the preceding draw leaves the lake
+        // bed's normal and reflection weight visible through the ice. Write the
+        // same targets as DrawPiece. Keep the engine's pending depth update.
+        auto& state = RE::BSGraphics::RendererShadowState::GetSingleton()->GetRuntimeData();
+        state.stateUpdateFlags.reset(RE::BSGraphics::DIRTY_ALPHA_BLEND);
+        gContext->OMSetBlendState(gOpaque, nullptr, 0xFFFFFFFF);
         // An alpha-tested hole must discard before depth is written. Only
         // opaque replay draws can use the early depth permutation.
         const auto index = gPieceSpecular ? 1 : 0;
