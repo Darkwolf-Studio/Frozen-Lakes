@@ -44,6 +44,45 @@ int main() {
         check(!stalled.reconsider(8500,1600,1) && !stalled.reconsider(9900,1600,1),"a pause resets the clock");
         for(unsigned ms=10000;ms<=11800;ms+=100)
             check(!stalled.reconsider(ms,1600,ms<11000?1:2),"a new movement thread gets a fresh window");
+        PursuitProgress blocked,closing,retreat,slow,strafing;
+        unsigned failures=0,circles=0;
+        for(unsigned ms=100;ms<=20000;ms+=100) {
+            const float id=float(ms/1200);
+            blocked.observe(ms,target,1600);
+            closing.observe(ms,target,3200.f-ms*.12f);
+            retreat.observe(ms,{float(ms)*.2f,0,612},1600);
+            slow.observe(ms,target,1600);
+            strafing.observe(ms,target,1600);
+            if(blocked.waiting(ms,id)) {
+                check(ms>=2500,"no early failure");
+                ++failures;
+            }
+            check(!closing.waiting(ms,id) && !retreat.waiting(ms,id),"let real progress and moving targets continue");
+            check(!slow.waiting(ms,10),"one long request is not multiple failures");
+            if(strafing.reconsiderCircle(ms,1600,1)) ++circles;
+        }
+        check(failures==2 && circles==1,"limited retries without progress");
+        check(!slow.waiting(22000,11),"stale sample");
+        slow.observe(22000,target,1600);
+        check(!slow.waiting(22000,12),"eligibility gap resets requests");
+        PursuitProgress loop;
+        unsigned retargets=0;
+        for(unsigned ms=100;ms<=4600;ms+=100) {
+            loop.observe(ms,target,1600);
+            if(ms<850 || ms>=3000) retargets+=loop.waiting(ms,ms<850 ? 4 : 7);
+            else loop.reconsiderCircle(ms,1600,42);
+        }
+        check(retargets==1,"a circle between failed searches cannot reset the approach");
+        loop.observe(4700,target,1430);
+        check(!loop.waiting(4700,8),"a closing approach starts a new window");
+        PursuitProgress delayed;
+        for(unsigned ms=100;ms<=6000;ms+=100) {
+            delayed.observe(ms,target,1630);
+            if(ms>=1200 && ms<=2000) check(!delayed.waiting(ms,85.454f),"allow a first wait");
+            if(ms>=2600 && ms<=3000) check(!delayed.waiting(ms,86.860f),"let a fresh retry finish");
+            if(ms==3100) delayed.moving();
+            if(ms>=3400) check(!delayed.waiting(ms,87.2f),"movement clears old retry history");
+        }
     }
     const std::vector<int> water{0,waterFlag|1}, dry{0,waterFlag|deletedFlag};
     check(arrivedOverIce(true,true,water,identity),"late, unlinked water after the first empty listing");

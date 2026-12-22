@@ -10,6 +10,7 @@
 #include <SKSE/SKSE.h>
 #ifndef FROZEN_LAKES_VR_ONLY
 #include <RE/C/CombatBehaviorController.h>
+#include <RE/C/CombatBehaviorAdvance.h>
 #include <RE/C/CombatBehaviorThread.h>
 #include <RE/C/CombatBehaviorTreeNode.h>
 #include <RE/C/CombatController.h>
@@ -196,18 +197,19 @@ namespace {
     };
     std::unordered_map<RE::FormID,Raised> raised;
 
-    // Combat runs on its own jobs. Publish only handle IDs and distances
+    // Combat runs on its own jobs. Publish only handles and movement samples
     // here. Never inspect a live ice reference or hold a world lock from
     // the behavior tree, and never retain a pointer into that tree.
     struct Pursuit {
         using Node=RE::CombatBehaviorTreeNode;
         using Thread=RE::CombatBehaviorThread;
         using Update=void(Node*,Thread*);
-        static inline REL::Relocation<Update*> previous;
+        static inline REL::Relocation<Update*> previousCircle,previousAdvance;
         struct Sample {
             std::uint32_t actor{},target{};
             float distance{};
-            CircleProgress progress;
+            bool pathing{};
+            PursuitProgress progress;
         };
         static inline std::mutex gate;
         static inline std::vector<Sample> ready;
@@ -250,16 +252,17 @@ namespace {
                     std::max(pos.x,end.x),std::max(pos.y,end.y)),[&](const auto& hole){
                         return overlaps(from,to,to,hole);
                     })) continue;
-                next.push_back({handle.native_handle(),target,gap,{}});
+                next.push_back({handle.native_handle(),target,gap,a->IsPathing(),{}});
             }
             const auto now=GetTickCount64();
             std::scoped_lock hold{gate};
             if(now-sampled<=450) for(auto& n:next) for(const auto& s:ready)
                 if(n.actor==s.actor && n.target==s.target) n.progress=s.progress;
+            for(auto& n:next) n.progress.observe(now,{end.x,end.y,end.z},n.distance);
             ready.swap(next);
             sampled=now;
         }
-        static bool stalled(const RE::CombatController& cc,std::uint32_t thread) {
+        static bool stalled(const RE::CombatController& cc,Thread& thread,bool advance) {
             const auto now=GetTickCount64();
             std::unique_lock hold{gate,std::try_to_lock};
             if(!hold || ready.empty() || now-sampled>360) return false;
@@ -271,27 +274,47 @@ namespace {
             if(!state || !state->isDetected || state->targetLost || state->isFleeing ||
                !state->unreachableLocations.empty() || !cc.inventory ||
                !(cc.inventory->maximumRange>0 && cc.inventory->maximumRange<350.f) ||
-               cc.inactive || cc.ignoringCombat || cc.stoppedCombat) return false;
-            return pair->progress.reconsider(now,pair->distance,thread);
+               cc.inactive || cc.ignoringCombat || cc.stoppedCombat) {
+                pair->progress={};
+                return false;
+            }
+            if(!advance) return pair->progress.reconsiderCircle(now,pair->distance,thread.threadID);
+
+            // Only this node's own Update owns its Advance frame. Leave
+            // running, pending first searches and unrelated paths alone.
+            using Advance=RE::CombatBehaviorAdvance;
+            const auto& stack=thread.stack;
+            if(!stack.buffer || stack.size>stack.bufferSize ||
+               stack.size<sizeof(Advance) || thread.stackPos>stack.size-sizeof(Advance)) return false;
+            const auto* path=thread.GetCurrentStackObject<Advance>().path.get();
+            if(!path || path->actorhandle.native_handle()!=pair->actor) return false;
+            if(path->state==RE::CombatPath::STATE::kMoving) pair->progress.moving();
+            if(pair->pathing || path->state!=RE::CombatPath::STATE::kWaitingRepath) return false;
+            return pair->progress.waiting(now,path->PathRetryTimer.aiTimer);
         }
+        template<bool advance>
         static void update(Node* node,Thread* thread) {
             const auto* tree=thread ? thread->controller : nullptr;
             const auto* cc=tree ? tree->combatController : nullptr;
             if(cc && thread->currentNode==node && thread->failState.get()==Thread::FailState::kOk &&
-               stalled(*cc,thread->threadID)) {
-                // Finish this action in its own Update. Its parent chooses
-                // what to do next, including another strafe if necessary.
+               stalled(*cc,*thread,advance)) {
+                // Returning a failed search to the selector lets it consider
+                // another approach. Do not restart a path or move the actor.
                 static std::atomic<unsigned> reports{};
                 if(reports.fetch_add(1)<8)
-                    spdlog::info("Paths: reconsider distant circle over ice, actor handle {:08X}",cc->attackerHandle.native_handle());
+                    spdlog::info("Paths: {} over ice, actor handle {:08X}",advance ? "repeated path search" : "reconsider distant circle",cc->attackerHandle.native_handle());
+                if constexpr(advance) thread->SetFailed(true);
                 thread->Ascend();
                 return;
             }
-            previous(node,thread);
+            if constexpr(advance) previousAdvance(node,thread);
+            else previousCircle(node,thread);
         }
         static void install() {
             REL::Relocation<std::uintptr_t> table{RE::VTABLE_CombatBehaviorTreeNodeObject_CombatBehaviorCircleDistant_[0]};
-            previous=table.write_vfunc(0x04,update);
+            REL::Relocation<std::uintptr_t> approach{RE::VTABLE_CombatBehaviorTreeNodeObject_CombatBehaviorAdvance_[0]};
+            previousCircle=table.write_vfunc(0x04,update<false>);
+            previousAdvance=approach.write_vfunc(0x04,update<true>);
         }
     };
     // A navmesh object as it was seen: its address and a digest of its

@@ -125,6 +125,63 @@ struct CircleProgress {
         return true;
     }
 };
+
+// A stationary target can produce a sequence of short Advance requests that
+// never get a route. Changing action threads does not change that target.
+// Let one circle finish early per approach, then leave room for a flanking
+// move. Only fail an Advance that is itself waiting on a repeated search.
+struct PursuitProgress {
+    CircleProgress circle;
+    Corner target{};
+    float gap{},retryStamp{};
+    std::uint64_t observed{},since{},firstWait{},lastWait{},requestSince{},retryAfter{};
+    unsigned failures{};
+    bool circled{},repeated{};
+
+    void observe(std::uint64_t now,Corner end,float distance) {
+        if(!observed || now-observed>450 || std::hypot(target.x-end.x,target.y-end.y)>80.f ||
+           std::abs(target.z-end.z)>16.f || gap-distance>=128.f) {
+            *this={};
+            target=end;
+            gap=distance;
+            since=now;
+        }
+        observed=now;
+    }
+    bool reconsiderCircle(std::uint64_t now,float distance,std::uint32_t thread) {
+        if(circled || now<retryAfter || !circle.reconsider(now,distance,thread)) return false;
+        circled=true;
+        return true;
+    }
+    void moving() {
+        firstWait=0;
+        repeated=false;
+    }
+    bool waiting(std::uint64_t now,float stamp) {
+        if(!observed || now-observed>360 || now<retryAfter || failures>=2 || !std::isfinite(stamp)) return false;
+        if(!firstWait || now-lastWait>3500) {
+            firstWait=requestSince=now;
+            retryStamp=stamp;
+            repeated=false;
+        }
+        // The game timer identifies a request. Counting AI ticks would
+        // make a single slow search look like many failures at high FPS.
+        if(stamp!=retryStamp) {
+            retryStamp=stamp;
+            requestSince=now;
+            repeated=true;
+        }
+        lastWait=now;
+        // Even a second request may deliver a usable path shortly after
+        // the stamp changes. Let the new request run before taking action.
+        if(!repeated || now-requestSince<500 || now-firstWait<1100 || now-since<2400) return false;
+        ++failures;
+        retryAfter=now+5000;
+        firstWait=0;
+        circled=true;
+        return true;
+    }
+};
 // How far the two sides of a link between navmeshes may end apart in height
 // and a walker still crosses it: no more than a shore corner may stand off the
 // ice top.
