@@ -8,7 +8,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from build_edges import write_geometry
-from build_openings import SQUARE, cap_mesh, opening
+from build_openings import SQUARE, cap_mesh, cut
 
 
 # Clockwise names are avoided here: corners go counterclockwise from southwest.
@@ -97,8 +97,7 @@ def build(data):
                           '|'.join(ring_text(p) for p in polys))
         for style in range(2):
             for anchor in range(9):
-                hole = opening(style, anchor, 0)
-                remaining = sheet.difference(hole)
+                hole, remaining = cut(sheet, style, anchor, 0)
                 if sheet.area - remaining.area < 1e-10:
                     form, rim = clear_id, model
                 else:

@@ -28,21 +28,21 @@ namespace FrozenWater
 	static const float NewIceHours = 48.0;       // game hours a refrozen hole takes to thicken like the sheet round it
 	static const float NewIceThickness = 0.04;   // metres: the black ice that first closes a hole
 
-	// How young the ice is at a refrozen hole: 1 over the whole hole the moment it closes, the old sheet's front then closing in from the
-	// rim; the rim's line is a crack, as the old edge stays one. The edge is broken by noise so it is never the hole piece's outline.
+	// x is the thin sheet growing inward, y the cloudy fragments trapped near its edge.
+	// Both fade completely before the host drops the marker at 48 hours.
 	float2 NewIce(float2 worldPosition, float4 hole)
 	{
 		const float hoursSince = hole.w;
 		if (hoursSince < 0.0 || hole.z <= 0.0)
 			return 0.0;
-		float distance = length(worldPosition - hole.xy);
-		float rim = hole.z * (0.82 + 0.36 * ValueNoise(worldPosition / 35.0));
-		float grown = saturate(hoursSince / NewIceHours);
-		// past the middle by the front's own blur and noise at 48 hours, so the hole closes fully
-		float front = (rim + 30.0) * (1.0 - grown) - 30.0 + (ValueNoise(worldPosition / 14.0) - 0.5) * 18.0;
-		float young = (1.0 - smoothstep(rim - 6.0, rim + 6.0, distance)) * (1.0 - smoothstep(front - 16.0, front + 16.0, distance));
-		float edge = (1.0 - smoothstep(0.0, 3.0, abs(distance - rim))) * (1.0 - 0.6 * grown);
-		return float2(young, edge);
+		const float grown = saturate(hoursSince / NewIceHours);
+		const float fresh = 1.0 - smoothstep(0.0, 1.0, grown);
+		const float grain = ValueNoise(worldPosition / 13.0);
+		const float rim = hole.z * (0.82 + 0.36 * ValueNoise(worldPosition / 35.0));
+		const float margin = length(worldPosition - hole.xy) - rim + (grain - 0.5) * 12.0;
+		const float young = 1.0 - smoothstep(-22.0, 15.0, margin + 0.40 * grown * hole.z);
+		const float debris = smoothstep(0.48, 0.82, grain) * (1.0 - smoothstep(0.0, 18.0, abs(margin + 6.0)));
+		return float2(young, debris) * fresh;
 	}
 
 	struct LakeIce
@@ -96,18 +96,35 @@ namespace FrozenWater
 		state.snow *= 1.0 - newIce.x;
 		Surface surface = Evaluate(position, positionDx, positionDy, view, min(across.x, across.y), ICE_SUN_DIRECTION.xy, state, FrozenWaterCracks, FrozenWaterBubbles, FrozenWaterSkin, FrozenWaterFloes, FrozenWaterDrift, FrozenWaterSampler, FrozenWaterSampler);
 
+		// The old cracks and deep bubbles end at the break. Slush is lit with the ice
+		// beneath it and only clouds a small part of the light coming through.
+		surface.seam *= 1.0 - newIce.x;
+		surface.interior.color *= 1.0 - 0.72 * newIce.x;
+		surface.interior.transmittance = lerp(surface.interior.transmittance, 1.0, 0.72 * newIce.x);
+		Over(surface.interior, float3(0.17, 0.24, 0.29), newIce.y * 0.11);
+
 		// What the clear sheet shows: the water below it as Shade lights it (near black over deep water), and the light the crack walls and
 		// bubbles send back
 		float3 seen = exp(-surface.absorption * behindPath);
 		float3 clear = ICE_WORKING_COLOR(surface.inscatter) * (1.0 - seen) * surface.interior.transmittance + surface.interior.color * 0.5;
 		float3 color = lerp(clear, float3(0.62, 0.73, 0.80), surface.whiteIce * 0.90);
-		color = lerp(color, float3(0.80, 0.88, 0.93), max(surface.seam, newIce.y * 0.8));
+		color = lerp(color, float3(0.80, 0.88, 0.93), surface.seam);
 		float hit = ICE_PIECE_DATA(0).x > 0.5 ? HitCracks(worldPosition, ICE_PIECE_DATA(0).yz) : 0.0;
 		color = lerp(color, float3(0.82, 0.90, 0.95), hit * 0.85);
 
 		LakeIce ice;
 		ice.up = smoothstep(0.55, 0.85, worldNormal.z);
-		ice.color = lerp(IceSide, color, ice.up);
+		ice.color = color;
+		[branch] if (ice.up < 1.0)
+		{
+			// Exposed facets contain streaks of trapped air. Anchor them in the wall,
+			// with uninterrupted shading across adjacent faces of a single break.
+			float height = cameraRelative.z + ICE_CAMERA_POSITION(eyeIndex).z;
+			float flecks = ValueNoise(worldPosition / 11.0 + height * float2(0.09, -0.05));
+			float cloud = smoothstep(0.24, 0.81, flecks);
+			float3 side = lerp(float3(0.12, 0.22, 0.27), IceSide, cloud);
+			ice.color = lerp(side, color, ice.up);
+		}
 		ice.roughness = lerp(0.55, lerp(lerp(surface.roughness, 0.45, hit), 0.85, surface.snow), ice.up);
 		// The drifts' relief in the normal, so the game's own sun and sky shade them and a snowed sheet is never flat white
 		float3 snowNormal = normalize(float3(-surface.snowSlope * SnowRelief, 1.0));
@@ -119,7 +136,7 @@ namespace FrozenWater
 			ice.snowTexel = SampleGroundSnow(snowUv, snowUvDx, snowUvDy);
 		// Shade's own weights for the bed under the sheet, kept off white ice, seams, a hit's cracks and snow
 		ice.through = SheetTransmission * seen * exp(-surface.absorption * behindPath * max(-view.z, 0.15)) * surface.interior.transmittance *
-		              (1.0 - surface.whiteIce * 0.90) * (1.0 - max(surface.seam, newIce.y * 0.8)) * (1.0 - hit * 0.85) * ice.up * (1.0 - ice.snow);
+		              (1.0 - surface.whiteIce * 0.90) * (1.0 - surface.seam) * (1.0 - hit * 0.85) * ice.up * (1.0 - ice.snow);
 		return ice;
 	}
 
