@@ -204,5 +204,48 @@ int main() {
     if(weaponStrike(healed,{3,6},false,3,20,mid,0)!=WeaponResult::ignored ||
        weaponStrike(healed,{3,6},false,3,4,{NAN,0},0)!=WeaponResult::ignored ||
        healed.contains({3,6})) return 62;
+    // A refrozen hole: a square opening a third of the tile wide, off centre,
+    // becomes a disc of the same area round its centroid in world units.
+    const std::vector<PlanarPoint> third{{0.f,0.f},{1.f/3,0.f},{1.f/3,1.f/3},{0.f,1.f/3}};
+    const auto disc=refrozenDisc(third,{2,-1},30.);
+    if(!disc || disc->at!=30. || std::abs(disc->x-(2+1.f/6)*spacing)>.01f || std::abs(disc->y-(-1+1.f/6)*spacing)>.01f ||
+       std::abs(disc->radius-std::sqrt(1.f/9/3.14159265f)*spacing)>.01f) return 63;
+    std::vector<PlanarPoint> reversed(third.rbegin(),third.rend());
+    const auto flipped=refrozenDisc(reversed,{2,-1},30.);
+    if(!flipped || std::abs(flipped->radius-disc->radius)>.01f || std::abs(flipped->x-disc->x)>.01f) return 64;
+    if(refrozenDisc({{0,0},{1,0}},{0,0},1.) || refrozenDisc(third,{0,0},NAN) ||
+       refrozenDisc({{0,0},{1,0},{2,0}},{0,0},1.)) return 65;
+    RefrozenMap young{{{0,0},{10.,0,0,1}},{{1,0},{40.,0,0,1}},{{2,0},{70.,0,0,1}}};
+    const auto aged=pruneRefrozen(young,59.);
+    if(aged.size()!=2) return 73;
+    if(young.contains({0,0}) || !young.contains({1,0}) || young.contains({2,0})) return 66;
+    // A hole near its tile's edge reaches the tile beside it; a coarse sheet
+    // over it carries it too; of two the one that closed last wins.
+    const Refrozen nearEdge{10.,150.f,0.f,80.f};
+    if(!reaches({{0,0},1},nearEdge) || !reaches({{1,0},1},nearEdge) || reaches({{2,0},1},nearEdge) ||
+       !reaches({{0,0},4},nearEdge)) return 67;
+    RefrozenMap two{{{0,0},{10.,150.f,0.f,80.f}},{{1,0},{20.,330.f,0.f,80.f}}};
+    const auto pick=youngIce(two,{{1,0},1},30.);
+    if(pick.size()!=2 || pick[0].at!=20. || pick[1].at!=10. || !youngIce(two,{{1,0},1},70.).empty() ||
+       !youngIce(two,{{9,9},1},30.).empty()) return 68;
+    // A piece's own hole stays first though a hole next door closed after it.
+    RefrozenMap later{{{0,0},{10.,150.f,0.f,80.f}},{{1,0},{20.,170.f,0.f,80.f}}};
+    const auto own=youngIce(later,{{0,0},1},30.);
+    if(own.size()!=2 || own[0].at!=10. || own[1].at!=20.) return 69;
+    // A sheet over many young holes names the most a renderer reads.
+    RefrozenMap many;
+    for(int i=0;i<6;++i) many[{i,0}]=Refrozen{10.+i,float(i)*spacing,0.f,40.f};
+    const auto six=youngIce(many,{{0,0},8},30.);
+    if(six.size()!=6 || six[0].at!=15. || six[5].at!=10.) return 70;
+    for(int i=0;i<20;++i) many[{i%8,i/8}]=Refrozen{10.+i,float(i%8)*spacing,float(i/8)*spacing,40.f};
+    const auto capped=youngIce(many,{{0,0},8},40.);
+    if(capped.size()!=maxNewIce || capped[0].at!=29.) return 72;
+    // A refrozen hole broken open again loses its record; a closed one keeps it.
+    DamageMap states;
+    states[{1,0}].until=40.;
+    states[{0,0}].until=10.;
+    RefrozenMap broken=two;
+    const auto letGo=dropReopened(broken,states,30.);
+    if(letGo.size()!=1 || letGo[0].at!=20. || broken.contains({1,0}) || !broken.contains({0,0})) return 71;
     return 0;
 }
