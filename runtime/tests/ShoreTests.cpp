@@ -1,4 +1,5 @@
 #include "LakeShore.h"
+#include "FrozenWater/WaterTechnique.h"
 #include <memory>
 #include <set>
 using namespace lake_shore;
@@ -63,6 +64,16 @@ namespace {
 }
 
 int main() {
+    WaterTechnique::ShoreVisibility bank;
+    if (bank.Coverage(20000)!=0.0f) return 80;
+    bank.Seen(20000);
+    bank.Seen(20500);
+    if (bank.Coverage(20000)!=0.0f || bank.Coverage(21000)!=0.5f || bank.Coverage(22000)!=1.0f) return 81;
+    if (bank.Coverage(28500)!=1.0f || bank.Coverage(29500)!=0.5f) return 82;
+    bank.Seen(29500);
+    if (bank.Coverage(29500)!=0.5f || bank.Coverage(30500)!=1.0f || bank.Coverage(39500)!=0.0f) return 83;
+    bank.Seen(41000);
+    if (bank.Coverage(41000)!=0.0f || bank.Coverage(42000)!=0.5f) return 84;
     if(!shoreActors())return 11;
     int probes=0;
     auto solid=[&] { ++probes; return true; };

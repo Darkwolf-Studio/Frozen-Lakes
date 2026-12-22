@@ -51,6 +51,9 @@ float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
 #include "FrozenWater/ShoreIce.hlsli"
 
 static const float NoWater = -1e9;
+static const uint InputShadowMask = 64;
+static const uint InputEnb = 1024;
+Texture2D<float4> ShadowMaskTex : register(t14);
 
 struct PS_INPUT
 {
@@ -94,6 +97,21 @@ float4 main(PS_INPUT input) : SV_Target0
     const float3 match = pow(sunGamma + skyGamma, 2.2) / max(pow(sunGamma, 2.2) + pow(skyGamma, 2.2), 1e-6);
     const float3 sun = pow(sunGamma, 2.2) * match * ICE_SCATTER;
     const float3 sky = pow(skyGamma, 2.2) * match * ICE_SCATTER;
-    const float3 color = FrozenWater::ShoreSnow * grain * (sky + sun * saturate(dot(snowNormal, normalize(DirLightDirection))));
-    return float4(max(lerp(ToGamma(color), input.FogParam.rgb, input.FogParam.w), 0.0), collar);
+    float shadow = 1.0;
+    [branch] if (FrameInputs & InputShadowMask)
+        shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
+    // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
+    const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55));
+    // A shaded drift still receives light scattered off the surrounding ice.
+    const float diffuse = lerp(0.16, 1.0, shadow);
+    const float3 light = sky + sun * diffuse * saturate(dot(normal, normalize(DirLightDirection)));
+    float3 snow = ToGamma(FrozenWater::ShoreSnow * grain * light);
+    if (!(FrameInputs & InputEnb))
+    {
+        // Leave headroom for vanilla bloom. Roll off all channels together before applying fog.
+        const float peak = max(snow.r, max(snow.g, snow.b));
+        const float x = peak / 0.69;
+        snow *= rsqrt(sqrt(1.0 + x * x * x * x));
+    }
+    return float4(max(lerp(snow, input.FogParam.rgb, input.FogParam.w), 0.0), collar * 0.90);
 }

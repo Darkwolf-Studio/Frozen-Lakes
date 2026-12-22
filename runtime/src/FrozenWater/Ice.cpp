@@ -93,6 +93,7 @@ namespace
     bool gPieceSeen = false;
     const RE::BSRenderPass* gShorePass = nullptr;
     bool gShoreSpecular = false;
+    bool gShoreShadow = false;
     // The 5 x 5 cells round the camera: must match FrozenWaterShore in IceShore.hlsl
     struct Shore
     {
@@ -105,7 +106,7 @@ namespace
     float gShoreHigh = 0.0f;
     bool gShoreActive = false;
     const RE::TESWorldSpace* gPieceWorld = nullptr;
-    std::unordered_map<std::int64_t, std::uint64_t> gPieceCells;  // the cells a Frozen Lakes piece was last drawn in, and when
+    std::unordered_map<std::int64_t, WaterTechnique::ShoreVisibility> gPieceCells;
 
     std::int64_t CellKey(std::int32_t a_x, std::int32_t a_y)
     {
@@ -362,8 +363,8 @@ namespace
                 const std::size_t i = static_cast<std::size_t>(y * 5 + x);
                 // A bank is snowed only in a cell where Frozen Lakes' ice was drawn lately: it decides which lakes are frozen
                 const auto seen = gPieceCells.find(CellKey(cellX, cellY));
-                const bool lakeIce = seen != gPieceCells.end() && now - seen->second < 10000;
-                const float cover = lakeIce ? std::clamp(ice.cover * 4.0f, 0.0f, 1.0f) : 0.0f;
+                const float presence = seen == gPieceCells.end() ? 0.0f : seen->second.Coverage(now);
+                const float cover = presence * std::clamp(ice.cover * 4.0f, 0.0f, 1.0f);
                 gShore.cells[i] = { cover, ice.snow / kSnowRange, ice.wet, climb * (1.0f - 0.6f * ice.wet) };
                 // IceShore clips by the pixel's own cell height before interpolating cover from its neighbours.
                 if (cover <= 0.0f)
@@ -673,7 +674,7 @@ namespace
     // A piece of land near frozen water: its collar of snow, blended over the land just drawn
     void DrawShore(const RE::BSRenderPass* a_pass)
     {
-        gFrame.inputs = 0;
+        gFrame.inputs = gEnb ? kInputEnb : (gShoreShadow ? WaterTechnique::kShadowMask : 0u);
         if (gFieldUploaded && UploadFrame())
             Redraw(a_pass, gShoreShaders[gShoreSpecular ? 1 : 0], gFieldBuffer, gStateView, gBlend, false);
     }
@@ -698,6 +699,7 @@ namespace
             gShorePass = nullptr;
             constexpr std::uint32_t specular = 0x200, rimLighting = 0x800, ambientSpecular = 0x20000;
             const bool specularOut = (gLightingDescriptor & (specular | rimLighting | ambientSpecular)) != 0;
+            constexpr std::uint32_t shadowMask = 0x4000;
             // The landscape (techniques 8 and 19) within the collar's reach of frozen water: the vertex outputs IceShore.hlsl reads
             const std::uint32_t lightingTechnique = (gLightingDescriptor >> 24) & 0x3F;
             if (gReady && a_pass && a_pass->geometry && (lightingTechnique == 8 || lightingTechnique == 19)) {
@@ -706,6 +708,7 @@ namespace
                 if (gShoreActive && bound.center.z - bound.radius < gShoreHigh + 75.0f && bound.center.z + bound.radius > gShoreLow - 45.0f) {
                     gShorePass = a_pass;
                     gShoreSpecular = specularOut;
+                    gShoreShadow = !gEnb && (gLightingDescriptor & shadowMask) != 0;
                 }
                 return;
             }
@@ -721,7 +724,6 @@ namespace
             gPieceSpecular = specularOut;
             constexpr std::uint32_t alphaTest = 0x100000;
             gPieceAlphaTest = (gLightingDescriptor & alphaTest) != 0;
-            constexpr std::uint32_t shadowMask = 0x4000;
             gPieceShadow = !gEnb && (gLightingDescriptor & shadowMask) != 0;
             // A held piece's own draw becomes ours; one the game draws in its pass is drawn again over it
             if (gReplaying)
@@ -730,9 +732,10 @@ namespace
                 gPiecePass = a_pass;
             const auto& bound = a_pass->geometry->worldBound;
             const auto cell = [](float a_units) { return static_cast<std::int32_t>(std::floor(a_units / kCellSize)); };
+            const auto drawn = GetTickCount64();
             for (std::int32_t y = cell(bound.center.y - bound.radius); y <= cell(bound.center.y + bound.radius); ++y)
                 for (std::int32_t x = cell(bound.center.x - bound.radius); x <= cell(bound.center.x + bound.radius); ++x)
-                    gPieceCells[CellKey(x, y)] = GetTickCount64();
+                    gPieceCells[CellKey(x, y)].Seen(drawn);
             if (!std::exchange(gPieceSeen, true))
                 SKSE::log::info("Frozen Lakes' ice is drawn as this ice (descriptor {:08X})", gLightingDescriptor);
         }
