@@ -108,10 +108,12 @@ float4 main(PS_INPUT input) : SV_Target0
     float3 snow = ToGamma(FrozenWater::ShoreSnow * grain * light);
     if (!(FrameInputs & InputEnb))
     {
-        // Leave headroom for vanilla bloom. Roll off all channels together before applying fog.
+        // Lift shaded daylight snow clear of blue ice. Leave deep night tones alone
+        // and roll off bright sun before vanilla bloom, preserving the hue.
         const float peak = max(snow.r, max(snow.g, snow.b));
-        const float x = peak / 0.69;
-        snow *= rsqrt(sqrt(1.0 + x * x * x * x));
+        const float lift = 1.0 + 0.48 * smoothstep(0.12, 0.39, peak);
+        const float x = lift * peak / 0.74;
+        snow *= lift * rsqrt(sqrt(1.0 + x * x * x * x));
     }
     return float4(max(lerp(snow, input.FogParam.rgb, input.FogParam.w), 0.0), collar * 0.90);
 }
