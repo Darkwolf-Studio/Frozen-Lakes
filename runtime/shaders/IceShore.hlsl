@@ -42,6 +42,7 @@ cbuffer FrozenWaterShore : register(b8)
 #define ICE_CAMERA_POSITION(eyeIndex) float3((ShoreHeights[6].yz + 0.5) * 4096.0, 0.0)
 #define ICE_SCATTER 1.0  // the game's gamma lighting: the light as the land takes it
 #define ICE_SHORE_CELL(index) ShoreCells[index]
+#define ICE_LOCAL_SHORE_COVER
 #define ICE_NOISE(position) FrozenWater::ValueNoise(position)
 
 float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
@@ -107,7 +108,7 @@ float4 main(PS_INPUT input) : SV_Target0
     [branch] if (FrameInputs & InputShadowMask)
         shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
     // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
-    const float rise = smoothstep(9.0, 36.0, world.z - waterHeight);
+    const float rise = smoothstep(19.0, 40.0, world.z - waterHeight);
     const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55 * rise));
     float3 ground = 0.0;
     [branch] if (FrozenWaterGroundSnowKind != 0)
@@ -115,5 +116,7 @@ float4 main(PS_INPUT input) : SV_Target0
     const float3 snow = LakeSnowGamma(ground, grain, sky, sun, saturate(dot(normal, normalize(DirLightDirection))), shadow, 0.0);
     float2 drift = LakeSnowRelief(world.xy, uvDx * FrozenWater::GroundSnowTile, uvDy * FrozenWater::GroundSnowTile);
     const float feather = saturate(collar + (drift.x - 0.5) * 2.6 * collar * (1.0 - collar));
-    return float4(max(lerp(snow * drift.y, input.FogParam.rgb, input.FogParam.w), 0.0), feather);
+    // A dry neighbour can change the shape of the bank, but must not show
+    // through a loaded cell's snow. Apply its own time fade after the grain.
+    return float4(max(lerp(snow * drift.y, input.FogParam.rgb, input.FogParam.w), 0.0), feather * ShoreCells[index].x);
 }

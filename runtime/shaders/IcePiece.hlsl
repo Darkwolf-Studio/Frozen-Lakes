@@ -197,18 +197,8 @@ PS_OUTPUT main(PS_INPUT input)
     {
         const float2 drift = LakeSnowRelief(cameraRelative.xy + FrameCamera.xy, snowDx, snowDy);
         const float3 snow = LakeSnowGamma(ice.snowTexel, 1.0, sky, sun, sunCos, snowShadow, points) * drift.y;
-        float3 lit = ToLinear(snow);
-        // Carry snow already drawn on the bank over the join. Estimate vertical
-        // separation rather than using the view-ray length at shallow angles.
-        [branch] if ((FrameInputs & InputBehind) && behindPath < FrozenWater::LakeBehindPath)
-        {
-            const float clearance = behindPath * max(0.05, -view.z);
-            const float spread = 0.22 + 0.62 * drift.x;
-            const float margin = 1.0 - smoothstep(0.0, spread, clearance);
-            const float bank = smoothstep(0.38, 0.82, dot(behind, 0.33333) / max(dot(lit, 0.33333), 0.0001));
-            lit = lerp(lit, behind, margin * bank);
-        }
-        color = lerp(color, lit, ice.snow);
+        // A full drift is opaque. Only the uncovered fraction can transmit the bed.
+        color = lerp(color, ToLinear(snow), ice.snow);
     }
     // The sun's glint and the sky's sheen on the clear ice, none on snow
     const float3 halfVector = normalize(sunDirection - view);

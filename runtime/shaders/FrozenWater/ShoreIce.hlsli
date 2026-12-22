@@ -53,14 +53,19 @@ namespace FrozenWater
 				float slope = sqrt(max(1.0 - worldNormal.z * worldNormal.z, 0.0)) / max(worldNormal.z, 0.05);
 				float away = max(above, 0.0) / max(slope, 0.02);
 				float inside = 1.0 - max(max(above, 0.0) / max(climb, 1.0), away / max(climb * ShoreWidth, 1.0));
-				// A ragged fringe of small pockets follows the bank above the water.
-				// Keep the foot closed so the terrain cannot split the snow in two.
-				float rim = inside - (0.41 * middle + 0.34 * (fine.x - 0.5) + 0.21 * (fine.y - 0.5)) * saturate(above / 11.0);
-				collar = smoothstep(-0.12, 0.24, rim);
+				// The physical top is above the water plane. Bury the intersection
+				// with a continuous foot before breaking up the outer edge.
+				float foot = 19.0 + 6.0 * middle + 4.0 * fine.y;
+				float fade = smoothstep(foot, foot + 8.0, above);
+				float rim = inside - (0.41 * middle + 0.34 * (fine.x - 0.5) + 0.21 * (fine.y - 0.5)) * fade;
+				collar = max(1.0 - fade, smoothstep(-0.12, 0.24, rim));
 				float lip = smoothstep(-0.14, 0.28, rim) * (1.0 - smoothstep(0.28, 0.68, rim));
-				collar *= saturate((above + ShoreBelow) / 20.0) * state.x;
-				snowNormal = normalize(float3((fine - 0.5) * 0.16 + (middle - 0.5) * 0.22 + (broad - 0.5) * 0.15 + worldNormal.xy * lip * 0.44, 1.0));
-				grain = 0.93 + 0.11 * middle + 0.03 * fine.y + 0.10 * lip;
+				collar *= saturate((above + ShoreBelow) / 20.0);
+#ifndef ICE_LOCAL_SHORE_COVER
+				collar *= state.x;
+#endif
+				snowNormal = normalize(float3(((fine - 0.5) * 0.16 + (middle - 0.5) * 0.22 + (broad - 0.5) * 0.15 + worldNormal.xy * lip * 0.44) * fade, 1.0));
+				grain = lerp(1.0, 0.93 + 0.11 * middle + 0.03 * fine.y + 0.10 * lip, fade);
 			}
 		}
 		return collar;
