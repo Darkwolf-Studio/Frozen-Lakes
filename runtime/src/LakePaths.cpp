@@ -8,14 +8,23 @@
 #include "LakePathsModel.h"
 #include "LakeBuild.h"
 #include <SKSE/SKSE.h>
+#ifndef FROZEN_LAKES_VR_ONLY
+#include <RE/C/CombatBehaviorController.h>
+#include <RE/C/CombatBehaviorThread.h>
+#include <RE/C/CombatBehaviorTreeNode.h>
+#include <RE/C/CombatController.h>
+#include <RE/C/CombatInventory.h>
+#endif
 #include <spdlog/spdlog.h>
 #include <Windows.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -186,6 +195,105 @@ namespace {
         LinkWatch links;
     };
     std::unordered_map<RE::FormID,Raised> raised;
+
+    // Combat runs on its own jobs. Publish only handle IDs and distances
+    // here. Never inspect a live ice reference or hold a world lock from
+    // the behavior tree, and never retain a pointer into that tree.
+    struct Pursuit {
+        using Node=RE::CombatBehaviorTreeNode;
+        using Thread=RE::CombatBehaviorThread;
+        using Update=void(Node*,Thread*);
+        static inline REL::Relocation<Update*> previous;
+        struct Sample {
+            std::uint32_t actor{},target{};
+            float distance{};
+            CircleProgress progress;
+        };
+        static inline std::mutex gate;
+        static inline std::vector<Sample> ready;
+        static inline std::uint64_t sampled{};
+        static void clear() {
+            std::scoped_lock hold{gate};
+            ready.clear();
+            sampled=0;
+        }
+        static void observe(RE::PlayerCharacter* pc,RE::TESWorldSpace* world,const Ice& ice) {
+            auto* actors=RE::ProcessLists::GetSingleton();
+            if(!actors || raised.empty() || !ice.hasSheets || !pc->IsInCombat() ||
+               pc->IsDead() || pc->IsSwimming() || pc->IsInMidair()) return clear();
+            const auto end=pc->GetPosition();
+            const auto top=ice.surface(end.x,end.y);
+            if(!top || std::abs(*top-end.z)>16.f) return clear();
+            const auto target=pc->GetHandle().native_handle();
+            std::vector<RE::ActorHandle> candidates;
+            actors->ForEachHighActor([&](RE::Actor* a) {
+                if(a && a!=pc && a->GetActorRuntimeData().currentCombatTarget.native_handle()==target)
+                    candidates.push_back(a->GetHandle());
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+            std::vector<Sample> next;
+            for(const auto& handle:candidates) {
+                auto a=handle.get();
+                if(!a || a->GetWorldspace()!=world || a->IsDisabled() || a->IsDeleted() ||
+                   !a->IsHumanoid() || !a->IsInCombat() || a->IsDead() || a->IsSwimming() ||
+                   a->IsFlying() || a->IsInMidair() || a->IsInKillMove() || a->IsOnMount() ||
+                   a->IsInRagdollState() || a->IsPlayerTeammate()) continue;
+                const auto* item=a->GetEquippedObject(false);
+                const auto* weapon=item ? item->As<RE::TESObjectWEAP>() : nullptr;
+                if(!weapon || weapon->IsBow() || weapon->IsCrossbow() || weapon->IsStaff()) continue;
+                const auto pos=a->GetPosition();
+                const float gap=std::hypot(end.x-pos.x,end.y-pos.y);
+                const Corner from{pos.x,pos.y,pos.z}, to{end.x,end.y,end.z};
+                if(!pursuitSpan(from,to,gap,ice.surface)) continue;
+                // Catch a sliver of an opening between surface samples too.
+                if(ice.outlines && std::ranges::any_of(ice.outlines(std::min(pos.x,end.x),std::min(pos.y,end.y),
+                    std::max(pos.x,end.x),std::max(pos.y,end.y)),[&](const auto& hole){
+                        return overlaps(from,to,to,hole);
+                    })) continue;
+                next.push_back({handle.native_handle(),target,gap,{}});
+            }
+            const auto now=GetTickCount64();
+            std::scoped_lock hold{gate};
+            if(now-sampled<=450) for(auto& n:next) for(const auto& s:ready)
+                if(n.actor==s.actor && n.target==s.target) n.progress=s.progress;
+            ready.swap(next);
+            sampled=now;
+        }
+        static bool stalled(const RE::CombatController& cc,std::uint32_t thread) {
+            const auto now=GetTickCount64();
+            std::unique_lock hold{gate,std::try_to_lock};
+            if(!hold || ready.empty() || now-sampled>360) return false;
+            const auto pair=std::ranges::find_if(ready,[&](const Sample& s){
+                return s.actor==cc.attackerHandle.native_handle() && s.target==cc.targetHandle.native_handle();
+            });
+            if(pair==ready.end()) return false;
+            const auto* state=cc.state;
+            if(!state || !state->isDetected || state->targetLost || state->isFleeing ||
+               !state->unreachableLocations.empty() || !cc.inventory ||
+               !(cc.inventory->maximumRange>0 && cc.inventory->maximumRange<350.f) ||
+               cc.inactive || cc.ignoringCombat || cc.stoppedCombat) return false;
+            return pair->progress.reconsider(now,pair->distance,thread);
+        }
+        static void update(Node* node,Thread* thread) {
+            const auto* tree=thread ? thread->controller : nullptr;
+            const auto* cc=tree ? tree->combatController : nullptr;
+            if(cc && thread->currentNode==node && thread->failState.get()==Thread::FailState::kOk &&
+               stalled(*cc,thread->threadID)) {
+                // Finish this action in its own Update. Its parent chooses
+                // what to do next, including another strafe if necessary.
+                static std::atomic<unsigned> reports{};
+                if(reports.fetch_add(1)<8)
+                    spdlog::info("Paths: reconsider distant circle over ice, actor handle {:08X}",cc->attackerHandle.native_handle());
+                thread->Ascend();
+                return;
+            }
+            previous(node,thread);
+        }
+        static void install() {
+            REL::Relocation<std::uintptr_t> table{RE::VTABLE_CombatBehaviorTreeNodeObject_CombatBehaviorCircleDistant_[0]};
+            previous=table.write_vfunc(0x04,update);
+        }
+    };
     // A navmesh object as it was seen: its address and a digest of its
     // triangles' flags and its corners' heights. A later copy that reuses a
     // freed one's address differs in what a swap changes (a cut, a raise), so
@@ -291,6 +399,7 @@ namespace {
     // partial shores repeatedly during a cold load. Once any route exists
     // the short limit on hole updates applies again.
     constexpr auto initialStream=std::chrono::seconds(15);
+    std::chrono::steady_clock::time_point localUntil{};
     // How long one update may spend planning once its first navmesh is done;
     // what is left goes on in the next update. One navmesh is always planned
     // whole, so the largest of a lake sets the most one update can cost.
@@ -726,6 +835,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     if(!at) return;
     const int reach=reachNow();
     const auto started=std::chrono::steady_clock::now();
+    Pursuit::observe(pc,world,ice);
     if(iceGeneration!=seenGeneration) {
         // The first change since the ice was last brought in line starts the
         // longest wait.
@@ -734,7 +844,14 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         generationMoved=started;
     }
     const bool moved=world->GetFormID()!=lastWorld || at->cellX!=lastX || at->cellY!=lastY || reach!=lastReach;
-    const bool iceSettled=iceGeneration!=lastGeneration && (started-generationMoved>=settle || started-firstPending>=(raised.empty() && lastReach==-2 ? initialStream : longest));
+    const bool cold=raised.empty() && lastReach==-2;
+    const bool quiet=started-generationMoved>=settle;
+    const bool finishLocal=localUntil!=decltype(localUntil){} && (quiet || started>=localUntil);
+    const bool early=cold && ice.hasSheets && !quiet && started-firstPending<initialStream &&
+        ((ice.nearbyReady && ice.nearbyReady()) ||
+            (started-firstPending>=longest && ice.surface(pc->GetPosition().x,pc->GetPosition().y)));
+    const bool iceSettled=finishLocal || (iceGeneration!=lastGeneration &&
+        (quiet || early || started-firstPending>=(cold ? initialStream : longest)));
     if(deferFirstRaise(!raised.empty(),moved,iceGeneration!=lastGeneration,iceSettled)) return;
     const bool due=retry && started>=retryAt;
     const bool watch=(ice.hasSheets || !raised.empty()) && started>=watchAt;
@@ -742,6 +859,11 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     // While the engine's obstacle batch is out no swap can go in; the work
     // waits, uncounted, for the next update.
     if(batchOutNow()) return;
+    // Give the player a crossing while distant sheets stream. Avoid swapping
+    // every half-built mesh in the grid. Finish even if the last local plan
+    // happened to see the final ice generation before the stream went quiet.
+    if(early) localUntil=firstPending+initialStream;
+    if(finishLocal) localUntil={};
     watchAt=started+watchEvery;
     // A swap adds to and removes from the cell's array, so the navmeshes are
     // listed first, each held from the moment it is read, and reconciled from
@@ -854,16 +976,16 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     std::unordered_set<RE::FormID> seen;
     auto list=listAll();
     noteChanges(list);
-    // First every navmesh that carries a raise or leaves the ring (taking a
-    // raise off open water never waits behind new raises), then the rest;
-    // within each, the ones visited longest ago first.
+    // Restore existing paths before opening new ones. For equal ages, start
+    // at the player instead of depending on the engine's cell listing order.
     const auto order=[&](const Entry& e) {
         const auto last=visitedIn.find(e.id);
-        return std::pair{e.inside && !raised.contains(e.id),last==visitedIn.end() ? 0ull : last->second};
+        return std::tuple{!raised.contains(e.id),last==visitedIn.end() ? 0ull : last->second,e.cell!=here};
     };
     std::ranges::stable_sort(list,[&](const Entry& a,const Entry& b){ return order(a)<order(b); });
     for(const auto& e:list) {
         seen.insert(e.id);
+        if(localUntil!=decltype(localUntil){} && e.cell!=here && !raised.contains(e.id)) continue;
         step(e.cell,static_cast<RE::NavMesh*>(e.mesh.get()),e.id,e.inside ? &ice : nullptr);
     }
     // A raised navmesh whose cell is no longer loaded here is put back too.
@@ -916,6 +1038,7 @@ void restoreAll([[maybe_unused]] const char* why,[[maybe_unused]] bool close) {
     const std::scoped_lock guard{state};
     reapSnapshots();
     if(close) closed=true;
+    Pursuit::clear();
     seenObject.clear();
     warned.clear();
     refused.clear();
@@ -927,6 +1050,7 @@ void restoreAll([[maybe_unused]] const char* why,[[maybe_unused]] bool close) {
     // The next sync raises again wherever the player is, even in the same
     // cell with the same ice.
     lastReach=-2;
+    localUntil={};
     seenGeneration=lastGeneration=~0ull;
     if(raised.empty()) { release(); return; }
     const auto started=std::chrono::steady_clock::now();
@@ -975,6 +1099,7 @@ void putBackPending() {
 
 void install() {
 #ifndef FROZEN_LAKES_VR_ONLY
+    Pursuit::install();
     if(auto* ui=RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(&loading);
 #endif
 }

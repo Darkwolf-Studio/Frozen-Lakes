@@ -15,6 +15,17 @@ static void check(bool result, const char* name) {
 
 int main() {
     {
+        StartupBudget budget;
+        check(StartupBudget::reserve(true,7,20) && StartupBudget::reserve(true,2,57),"leave room for bank placements");
+        check(!StartupBudget::reserve(false,7,57) && !StartupBudget::reserve(true,6,56),"regular stream keeps its slots");
+        check(!budget.available(10,52) && !budget.available(8,60),"crowd replacements still count");
+        for(unsigned i=0;i<3;++i) {
+            check(budget.available(7+i,57+i),"one slot per bank retry");
+            ++budget.used;
+        }
+        check(!budget.available(0,0),"no burst after a missed tick");
+    }
+    {
         using Shape = std::shared_ptr<int>;
         DrawRetention<Shape> retired;
         auto leaf=std::make_shared<int>(17);

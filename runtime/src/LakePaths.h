@@ -17,6 +17,7 @@ using Surface=std::function<std::optional<float>(float,float)>;
 // it, and the outlines of the open holes near a box (minX, minY, maxX, maxY).
 struct Ice {
     bool hasSheets{};
+    std::function<bool()> nearbyReady;
     Surface surface;
     std::function<bool(float,float)> opening;
     std::function<std::vector<std::vector<Corner>>(float,float,float,float)> outlines;

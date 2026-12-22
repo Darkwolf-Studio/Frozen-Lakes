@@ -27,6 +27,21 @@ inline constexpr bool deferFirstRaise(bool hasRaised,bool moved,bool pending,boo
     return !hasRaised && moved && pending && !settled;
 }
 
+// The streaming queue is sorted from the player out. Distant sheets can
+// still be loading when the whole nearby crossing has collision. Only use
+// this as a scheduling hint. The plan still tests every triangle and hole.
+template<class Queue,class Distance,class Supported>
+bool localIceReady(const Queue& queue,Distance distance,Supported supported) {
+    constexpr int nearTiles=6;  // 1,920 units, inside the fine ice footprint
+    bool any=false;
+    for(const auto& patch:queue) {
+        if(distance(patch)>nearTiles) break;
+        if(!supported(patch)) return false;
+        any=true;
+    }
+    return any;
+}
+
 // The Water triangle flag of a navmesh triangle (NVNM data).
 inline constexpr std::uint16_t waterFlag=0x200;
 inline constexpr std::uint16_t deletedFlag=0x8;
@@ -69,6 +84,47 @@ inline constexpr float seamReach=12.f;
 // walker crosses, and an opening in the ice can lie wholly on one between the
 // points taken inside the triangles on its two sides.
 inline constexpr float edgeStep=40.f;
+struct Corner { float x{},y{},z{}; };
+
+// Require support at both feet and along the approach. Keep the ordinary
+// behavior for someone still on dry land, even one step from the bank.
+template<class Surface>
+bool pursuitSpan(const Corner& from,const Corner& to,float distance,const Surface& surface) {
+    if(!(distance>=480.f && distance<=3200.f)) return false;
+    const auto top=surface(to.x,to.y);
+    if(!top || !(std::abs(to.z-*top)<=16.f && std::abs(from.z-*top)<=bankReach)) return false;
+    const int steps=static_cast<int>(std::ceil(distance/edgeStep));
+    for(int i=1;i<=steps;++i) {
+        const float t=float(i)/steps;
+        const auto z=surface(to.x+t*(from.x-to.x),to.y+t*(from.y-to.y));
+        if(!z || !(std::abs(*z-*top)<=seamReach)) return false;
+    }
+    return true;
+}
+
+// Give a distant melee strafe time to develop. Restart the clock whenever
+// it gains ground or the actor leaves this action. Bound repeat requests so
+// an unreachable target cannot make the AI restart its move every tick.
+struct CircleProgress {
+    std::uint64_t since{},last{},cooldown{};
+    std::uint32_t action{};
+    float initial{};
+    bool reconsider(std::uint64_t now,float distance,std::uint32_t thread) {
+        if(now<cooldown) return false;
+        const bool fresh=!last || now-last>450 || action!=thread;
+        action=thread;
+        last=now;
+        if(fresh || initial-distance>=80.f) {
+            since=now;
+            initial=distance;
+            return false;
+        }
+        if(now-since<1250) return false;
+        cooldown=now+2000;
+        last=0;
+        return true;
+    }
+};
 // How far the two sides of a link between navmeshes may end apart in height
 // and a walker still crosses it: no more than a shore corner may stand off the
 // ice top.
@@ -81,7 +137,6 @@ inline constexpr float besideOverlap=1.f;
 // How far off its parent's plane a corner of a cut piece may lie.
 inline constexpr float pieceReach=8.f;
 
-struct Corner { float x{},y{},z{}; };
 struct Triangle { std::array<std::uint16_t,3> corners{}; std::uint16_t flags{}; };
 
 struct Plan {

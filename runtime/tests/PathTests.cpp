@@ -19,6 +19,32 @@ int main() {
           "holes and settled surfaces can update");
 
     const auto identity=[](auto f){return f;};
+    const std::array<int,4> queued{0,1,6,7};
+    check(!localIceReady(queued,identity,[](int d){return d!=1;}),"wait for missing local support");
+    check(!localIceReady(queued,identity,[](int d){return d<6;}),"outer edge of a crossing still has to load");
+    check(localIceReady(queued,identity,[](int d){return d<=6;}),"open local routes while distant sheets stream");
+    check(!localIceReady(std::array{7,10},identity,[](int){return true;}),"no nearby ice is not a completed crossing");
+    {
+        const auto sheet=[](float,float){return std::optional{612.f};};
+        const Corner ashore{0,0,630}, target{1600,0,612};
+        check(pursuitSpan(ashore,target,1600,sheet),"supported approach");
+        check(!pursuitSpan(ashore,target,1600,[](float x,float){return x<12 ? std::nullopt : std::optional{612.f};}),
+            "do not change a move that starts on dry land");
+        check(!pursuitSpan(ashore,target,1600,[](float x,float){return x==800 ? std::nullopt : std::optional{612.f};}),
+            "missing support stops a pursuit retry");
+        check(!pursuitSpan(ashore,{1600,0,500},1600,sheet) && !pursuitSpan(ashore,{150,0,612},150,sheet),
+            "leave submerged and close targets alone");
+        CircleProgress stalled, advancing;
+        int retries=0;
+        for(unsigned ms=100;ms<=3200;ms+=100) {
+            retries+=stalled.reconsider(ms,1600,1);
+            check(!advancing.reconsider(ms,1700.f-ms*.17f,1),"do not interrupt a closing attack");
+        }
+        check(retries==1,"one rethink during sustained sideways movement");
+        check(!stalled.reconsider(8500,1600,1) && !stalled.reconsider(9900,1600,1),"a pause resets the clock");
+        for(unsigned ms=10000;ms<=11800;ms+=100)
+            check(!stalled.reconsider(ms,1600,ms<11000?1:2),"a new movement thread gets a fresh window");
+    }
     const std::vector<int> water{0,waterFlag|1}, dry{0,waterFlag|deletedFlag};
     check(arrivedOverIce(true,true,water,identity),"late, unlinked water after the first empty listing");
     check(!arrivedOverIce(true,true,dry,identity),"disabled water and dry terrain stay idle");

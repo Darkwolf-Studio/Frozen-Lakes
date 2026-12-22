@@ -167,6 +167,18 @@ namespace
     std::atomic_bool running=false, queued=false;
     std::atomic_uint generation{};
     PTP_TIMER timer{};
+    bool priming{};
+    Clock::time_point primeUntil{},nextUpdate{};
+    lake_streaming::StartupBudget primeBudget;
+    void primeTimer(bool enable) {
+        if(priming==enable || !timer) return;
+        priming=enable;
+        const DWORD period=enable ? 40 : 160;
+        LARGE_INTEGER due{};
+        due.QuadPart=-10000LL*period;
+        FILETIME delay{due.LowPart,static_cast<DWORD>(due.HighPart)};
+        SetThreadpoolTimer(timer,&delay,period,enable ? 0 : 30);
+    }
     const SKSE::LoadInterface* loader{};
     bool ownsSurfaces=false;
     std::uint32_t lastLocalBasin=0;
@@ -511,6 +523,8 @@ namespace
         }
     }
     void clearLive(bool retire) {
+        primeTimer(false);
+        primeUntil={};
         if(swimmerPocket && worlds.contains(currentWorld)) {
             auto& w=worlds.at(currentWorld);
             w.frozen[*swimmerPocket]=w.heights.at(*swimmerPocket);
@@ -1939,7 +1953,51 @@ namespace
             tracker.tick(pc,signal,true);
         });
     }
+    // Retry a single missing, unbroken sheet between ordinary updates. Use
+    // the same main-thread queue, cell checks and pending promotion as spawn.
+    // Never advance combat, weight, decay or navigation on these extra ticks.
+    void primeBank() {
+        if(dirty || !streamed.room() || !primeBudget.available(streamed.created,streamed.attempted)) return;
+        auto* pc=RE::PlayerCharacter::GetSingleton();
+        auto* ui=RE::UI::GetSingleton();
+        if(!pc || !ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+           ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || !pc->Get3D() || !tileBase) return;
+        auto* here=pc->GetParentCell();
+        auto* space=pc->GetWorldspace();
+        if(!attached(here) || here->IsInteriorCell() || !space || space->GetFormID()!=currentWorld ||
+           !inspected.contains(here->GetFormID()) || !queueIdle(here)) return;
+        const auto pos=pc->GetPosition();
+        if(Tile{axis(pos.x),axis(pos.y)}!=previous) return;
+        auto it=worlds.find(currentWorld);
+        auto* game=RE::TES::GetSingleton();
+        if(it==worlds.end() || !game) return;
+        auto& w=it->second;
+        for(const Patch p:wanted) {
+            if(distance_to(p,previous)>7) break;
+            if(p.size!=1 || pending.contains(p) || retry.contains(p) || live.contains(p) ||
+               !w.frozen.contains(p.first)) continue;
+            RE::NiPoint3 at{center(p.first.x,1),center(p.first.y,1),w.heights.at(p.first)};
+            if(game->GetCell(at)!=here) continue;
+            {
+                std::scoped_lock guard(damageMutex);
+                if(w.damage.contains(p.first) || lake_holes::select(currentWorld,w.frozen,w.damage,p.first,hour())) continue;
+            }
+            ++primeBudget.used;
+            ++streamed.attempted;
+            switch(spawn(p,w,space,false,nullptr)) {
+            case Placement::queued: ++streamed.created; break;
+            case Placement::busy: break; // still in the ordinary queue
+            case Placement::failed: retry[p]=Clock::now()+std::chrono::seconds(3); break;
+            }
+            return;
+        }
+    }
     void update() {
+        const auto tick=Clock::now();
+        if(priming && tick<nextUpdate) return primeBank();
+        nextUpdate=tick+std::chrono::milliseconds(150);
+        primeBudget={};
+        if(priming && tick>=primeUntil) primeTimer(false);
         lake_draws::outgoing.drain(lake_draws::frame());
         auto* pc=RE::PlayerCharacter::GetSingleton();
         auto* ui=RE::UI::GetSingleton();
@@ -2050,8 +2108,13 @@ namespace
                 snapshot=w.damage;
             }
             markLive(refrozeNow);
+            const bool fresh=wanted.empty() && live.empty() && pending.empty();
             if(crowdSplits.empty()) wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,splitPatches,frontSplits,desired);
             else wanted=cover(w.frozen,snapshot,t,when,w.waterRefs,crowdSplits.with(splitPatches),frontSplits,desired);
+            if(fresh && !wanted.empty() && distance_to(wanted.front(),t)<=7) {
+                primeUntil=now+std::chrono::seconds(8);
+                primeTimer(true);
+            }
             desired.clear();
             desired.insert(wanted.begin(),wanted.end());
             std::erase_if(pending,[&](const auto& item) {
@@ -2136,7 +2199,8 @@ namespace
         // Retry blocked cells on the next update, independently of failed
         // placements. Leave room for work in cells that are already loaded.
         auto revisit=std::min<std::size_t>(waitingForCell.size(),20);
-        while((revisit || nextPatch<wanted.size()) && streamed.room()) {
+        while((revisit || nextPatch<wanted.size()) && streamed.room() &&
+              !lake_streaming::StartupBudget::reserve(priming,streamed.created,streamed.attempted)) {
             Patch p;
             if(revisit) {
                 --revisit;
@@ -2168,7 +2232,12 @@ namespace
         });
         updateCrowd(space,now);
         updateShore(space,now);
-        lake_paths::sync(space,{!live.empty(),[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
+        lake_paths::sync(space,{!live.empty(),[t] {
+            return lake_paths::localIceReady(wanted,[t](Patch p){ return distance_to(p,t); },[](Patch p){
+                const auto sheet=live.find(p);
+                return sheet!=live.end() && supported(placed(sheet->second),p,lake_shore::Use::path);
+            });
+        },[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
             const Tile at{axis(x),axis(y)};
             const auto sheet=live.find({at,1});
             return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);

@@ -5,6 +5,20 @@
 #include <vector>
 
 namespace lake_streaming {
+// A busy cell can take just one placement before its next attach. Reserve
+// three of the ordinary update's ten slots for the closest missing sheets.
+// The regular update still services other cells and all changes to live ice.
+struct StartupBudget {
+    static constexpr unsigned slots=3;
+    unsigned used{};
+    bool available(unsigned created,unsigned attempted) const {
+        return used<slots && created<10 && attempted<60;
+    }
+    static bool reserve(bool priming,unsigned created,unsigned attempted) {
+        return priming && (created>=10-slots || attempted>=60-slots);
+    }
+};
+
 // A queued render pass has raw pointers to the geometry and its property.
 // Removing collision or detaching a node does not finish those draws. Count
 // rendered frames, not streaming ticks (several ticks can run in one frame).
