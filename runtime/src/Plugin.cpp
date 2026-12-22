@@ -27,6 +27,7 @@
 #ifdef FROZEN_LAKES_ICE_SHADER
 #include "FrozenWater/Ice.h"
 #endif
+#include "LakePaths.h"
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -84,6 +85,8 @@ namespace
         const lake_edges::Edge* edge{};
         lake_draws::Leaves leaves;
         lake_streaming::QuietPeriod missing;
+        // The walking paths last asked this sheet without its collision.
+        bool withoutCollision{};
     };
     struct Underfoot {
         RefKey support;
@@ -151,6 +154,9 @@ namespace
     Clock::time_point shoreUpdate{},shoreScan{};
     lake_shore::BirdHandles<RE::ActorHandle> shoreBirds;
     std::unordered_map<RefKey,Clock::time_point> recentlyLifted;
+    // Moves whenever a sheet of walkable ice appears or goes, so the walking
+    // paths are brought in line only when the ice under them changed.
+    std::uint64_t iceGeneration{};
 
     RE::FormID resolveMapID(RE::TESDataHandler* data,const std::string& key) {
         auto bar=key.find('|');
@@ -321,6 +327,7 @@ namespace
                 const unsigned mask=frontTemplatesReady ? cell.footprint(display) : (display.contains(cell.rank)?15u:0u);
                 if(mask) w.frozen.insert_or_assign(tile,w.heights.at(tile));
                 else w.frozen.erase(tile);
+                ++iceGeneration;
                 if(mask && mask!=15) {
                     fronts.insert_or_assign(tile,lake_season::frontKey(tile,mask));
                     ++partial;
@@ -516,6 +523,7 @@ namespace
         if(auto entry=byRef.find(a->second.id); entry!=byRef.end() && entry->second==p) byRef.erase(entry);
         destroy(a->second,replacement);
         live.erase(a);
+        ++iceGeneration;
     }
     void promote(Patch p,const Active& a,const Owner& ref) {
         if(live.contains(p)) removePatch(p,true);
@@ -524,6 +532,7 @@ namespace
         auto& leaves=live.at(p).leaves;
         lake_draws::forEachLeaf(ref->Get3D(),[&](auto* shape){leaves.emplace_back(shape);});
         byRef[a.id]=p;
+        ++iceGeneration;
         if(a.rim) {
             // Do not leave the collision of an old coarse sheet across the
             // opening after its replacement rim has actually loaded.
@@ -714,11 +723,15 @@ namespace
         return lake_shore::surfaceAt(x,y,[&](Tile t,Patch p)->lake_shore::SampleResult {
             const auto it=live.find(p);
             if(it==live.end())return {};
-            const auto& a=it->second;
+            auto& a=it->second;
             // A smaller broken sheet takes precedence over any larger patch
             // being phased out. Never fill a hole from the outgoing patch.
             if(!solidContact({a.id,{x,y,a.surface},p,t}))return {true,{}};
-            if(!supported(placed(a),p,use))return {true,{}};
+            const bool bears=supported(placed(a),p,use);
+            // A change of collision the paths see first is a change of the ice
+            // too, so the paths are planned again once it is back.
+            if constexpr(use==lake_shore::Use::path) if(bears==a.withoutCollision) { a.withoutCollision=!bears; ++iceGeneration; }
+            if(!bears)return {true,{}};
             return {true,a.surface};
         });
     }
@@ -1675,6 +1688,7 @@ namespace
         drainRetired();
         const bool entered=id!=currentWorld;
         if(entered) {
+            lake_paths::restoreAll("a change of worldspace");
             for(auto& [number,b]:basins) if(b.world==currentWorld) { b.visible.reset(); b.applied=false; }
             clearLive(true);
             currentWorld=id;
@@ -1682,7 +1696,7 @@ namespace
         }
         sampleSeasons(id,t,hour(),entered);
         auto it=worlds.find(id);
-        if(it==worlds.end()) { legacyExterior=false; return; }
+        if(it==worlds.end()) { legacyExterior=false; lake_paths::putBackPending(); return; }
         MeleeFrame::poll(pc);
         auto& w=it->second;
         const auto now=Clock::now();
@@ -1713,6 +1727,7 @@ namespace
             w.frozen[*swimmerPocket]=w.heights.at(*swimmerPocket);
             swimmerPocket.reset();
             dirty=true;
+            ++iceGeneration;
         }
         const auto* swimmerBank=swimming?lake_edges::find(id,t):nullptr;
         if(swimming && w.frozen.contains(t) && (!swimmerBank || swimmerBank->covers(t,pos.x,pos.y))) {
@@ -1735,6 +1750,7 @@ namespace
                         swimmerPocket=t;
                         w.frozen.erase(t);
                         dirty=true;
+                        ++iceGeneration;
                     }
                 }
             }
@@ -1776,6 +1792,12 @@ namespace
             for(auto& [p,a]:live) {
                 auto ref=placed(a);
                 if(!ref) { remove.push_back(p); continue; }
+                // The paths only ask the ice again when it changes: a sheet
+                // losing or getting back its collision is such a change.
+                if(const bool bears=supported(ref,p,lake_shore::Use::path); bears==a.withoutCollision) {
+                    a.withoutCollision=!bears;
+                    ++iceGeneration;
+                }
                 if(supported(ref,p)) {
                     if(a.missing.watching) ++streamStats.recovered;
                     a.missing={};
@@ -1852,6 +1874,24 @@ namespace
         }
         updatePressure(pc,pos,now);
         updateShore(space,now);
+        lake_paths::sync(space,{[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
+            const Tile at{axis(x),axis(y)};
+            const auto sheet=live.find({at,1});
+            return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);
+        },[](float minX,float minY,float maxX,float maxY) {
+            // A broken triangle can span the world; no navmesh triangle of a
+            // lake spans more than a few tiles.
+            constexpr int most=64;
+            std::vector<std::vector<lake_paths::Corner>> out;
+            const int x0=axis(minX), y0=axis(minY), x1=std::min(axis(maxX),x0+most), y1=std::min(axis(maxY),y0+most);
+            for(int ty=y0;ty<=y1;++ty) for(int tx=x0;tx<=x1;++tx) {
+                const auto sheet=live.find({Tile{tx,ty},1});
+                if(sheet==live.end() || !sheet->second.rim) continue;
+                auto& outline=out.emplace_back();
+                for(const auto& at:sheet->second.rim->aperture) outline.push_back({(tx+at.x)*spacing,(ty+at.y)*spacing,0.f});
+            }
+            return out;
+        }},iceGeneration);
     }
     void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
         const auto epoch=generation.load();
@@ -1975,6 +2015,7 @@ namespace
             ArrowContact::install();
             ShockRune::install();
             if(auto* actions=SKSE::GetActionEventSource()) actions->AddEventSink(&inputs);
+            lake_paths::install();
             timer=CreateThreadpoolTimer(queueTick,nullptr,nullptr);
             if(timer) {
                 LARGE_INTEGER due{}; due.QuadPart=-2500000;
@@ -1986,9 +2027,9 @@ namespace
             }
             break;
         }
-        case MI::kPreLoadGame: running=false; ++generation; clearLive(false); break;
-        case MI::kNewGame: ++generation; clearLive(false); revert(nullptr); running=true; break;
-        case MI::kPostLoadGame: running=m->data!=nullptr; dirty=true; break;
+        case MI::kPreLoadGame: lake_paths::restoreAll("a load",true); running=false; ++generation; clearLive(false); break;
+        case MI::kNewGame: lake_paths::restoreAll("a new game",true); ++generation; clearLive(false); revert(nullptr); lake_paths::reopen(); running=true; break;
+        case MI::kPostLoadGame: lake_paths::reopen(); running=m->data!=nullptr; dirty=true; break;
         }
     }
 }

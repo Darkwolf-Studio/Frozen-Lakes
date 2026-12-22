@@ -29,14 +29,16 @@ namespace lake_shore {
     }
     struct SampleResult { bool found{}; std::optional<float> surface; };
 
-    enum class Use { wheel, footing };
+    enum class Use { wheel, footing, path };
 
     // Live sheets passed the collision check when promoted. Other references
     // streaming into their cell must not restart the mill. Moving an actor
-    // always requires a fresh collision check, even on a known sheet.
+    // always requires a fresh collision check, even on a known sheet. A
+    // walking path built over a sheet lasts until the ice changes, so it asks
+    // the collision always, while the cell loads too.
     template<class Check>
     bool acceptsLiveIce(Use use,bool idle,Check checkCollision) {
-        return idle ? checkCollision() : use==Use::wheel;
+        return idle || use==Use::path ? checkCollision() : use==Use::wheel;
     }
 
     enum class Bird { unknown, generic, waterfowl };
