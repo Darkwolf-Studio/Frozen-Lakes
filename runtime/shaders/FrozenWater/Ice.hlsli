@@ -161,18 +161,25 @@ namespace FrozenWater
 		int2 cell = int2(floor(place));
 		float2 inside = place - cell + 0.5;
 		const uint4 h = CornerHashes(cell);
-		float3 random00 = UnpackHash(h.x), random10 = UnpackHash(h.y), random01 = UnpackHash(h.z), random11 = UnpackHash(h.w);
-		float4 toX = 0.22 + 0.56 * float4(random00.x, random10.x, random01.x, random11.x) + float4(0, 1, 0, 1) - inside.x;
-		float4 toY = 0.22 + 0.56 * float4(random00.y, random10.y, random01.y, random11.y) + float4(0, 0, 1, 1) - inside.y;
-		float4 square = toX * toX + toY * toY;
-		float nearestSquare = min(min(square.x, square.y), min(square.z, square.w));
-		float4 isNearest = square == nearestSquare ? 1.0 : 0.0;
-		float4 others = square + isNearest * 64.0;
-		float secondSquare = min(min(others.x, others.y), min(others.z, others.w));
-		float4 isSecond = others == secondSquare ? 1.0 : 0.0;
-		float2 nearest = float2(dot(toX, isNearest), dot(toY, isNearest));
-		float2 second = float2(dot(toX, isSecond), dot(toY, isSecond));
-		float3 seed = random00 * isNearest.x + random10 * isNearest.y + random01 * isNearest.z + random11 * isNearest.w;
+		// Picked by order, never by an exact match with the smallest distance: a driver may round the same distance two ways, and the match then
+		// fails pixel by pixel
+		float2 nearest = 0.0, second = 0.0;
+		float nearestSquare = 64.0, secondSquare = 64.0;
+		float3 seed = 0.0;
+		[unroll] for (int corner = 0; corner < 4; ++corner)
+		{
+			const float2 beside = float2(corner & 1, corner >> 1);
+			const float3 random = UnpackHash(h[corner]);
+			const float2 toPoint = 0.22 + 0.56 * random.xy + beside - inside;
+			const float square = dot(toPoint, toPoint);
+			const bool isNearest = square < nearestSquare;
+			const bool isSecond = square < secondSquare;
+			second = isNearest ? nearest : isSecond ? toPoint : second;
+			secondSquare = isNearest ? nearestSquare : isSecond ? square : secondSquare;
+			nearest = isNearest ? toPoint : nearest;
+			nearestSquare = isNearest ? square : nearestSquare;
+			seed = isNearest ? random : seed;
+		}
 		Plate plate;
 		float2 across = normalize(second - nearest);
 		plate.toCrack = across * (dot(0.5 * (nearest + second), across) * PlateSize);
@@ -373,19 +380,7 @@ namespace FrozenWater
 				float2 drift = sideways * rsqrt(max(1.0 - dot(sideways, sideways), 0.05));
 
 				// Bent by slow waves, or the long cracks would run dead straight; the noise textures would fray them
-				Plate plate;
-#if defined(ICE_FIXED_PLATES)
-				// Under ENB the per-plate mapping scatters cracks and bubbles into bright 2x2 blocks.
-				// Sample both fields in continuous world UVs and use their baked cracks alone.
-				[branch] if (ICE_FIXED_PLATES)
-				{
-					plate.turn = float2(1.0, 0.0);
-					plate.offset = 0.0;
-					plate.toCrack = float2(PlateSize, 0.0);
-				}
-				else
-#endif
-					plate = FindPlate(position + 1.8 * sin(position.yx * float2(0.29, 0.34) + float2(0.4, 2.1)));
+				const Plate plate = FindPlate(position + 1.8 * sin(position.yx * float2(0.29, 0.34) + float2(0.4, 2.1)));
 				const float2 plateUv = ToTile(uv, plate.turn) + plate.offset;
 				const float2 plateDx = ToTile(uvDx, plate.turn), plateDy = ToTile(uvDy, plate.turn);
 				const float2 plateFineDx = ToTile(fineDx, plate.turn), plateFineDy = ToTile(fineDy, plate.turn);
