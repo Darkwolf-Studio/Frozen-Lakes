@@ -737,7 +737,7 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
     const bool iceSettled=iceGeneration!=lastGeneration && (started-generationMoved>=settle || started-firstPending>=(raised.empty() && lastReach==-2 ? initialStream : longest));
     if(deferFirstRaise(!raised.empty(),moved,iceGeneration!=lastGeneration,iceSettled)) return;
     const bool due=retry && started>=retryAt;
-    const bool watch=!raised.empty() && started>=watchAt;
+    const bool watch=(ice.hasSheets || !raised.empty()) && started>=watchAt;
     if(!due && !moved && !iceSettled && !watch) return;
     // While the engine's obstacle batch is out no swap can go in; the work
     // waits, uncounted, for the next update.
@@ -791,7 +791,13 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
             planned.erase(id);
             round.visited.erase(id);
         }
-        bool any=false;
+        // In a planning round the regular loop already handles new meshes.
+        // On a watch tick there may be no raised neighbour to request that round.
+        bool any=ice.hasSheets && !due && !moved && !iceSettled &&
+            std::ranges::any_of(list,[&](const Entry& e) {
+                return arrivedOverIce(e.inside,changed.contains(e.id),e.mesh->triangles,
+                    [](const auto& t){ return t.triangleFlags.underlying(); });
+            });
         std::vector<std::array<Corner,2>> edges;
         bool gathered=false;
         for(const auto& [id,r]:raised) {
@@ -812,8 +818,8 @@ void sync([[maybe_unused]] RE::TESWorldSpace* world,[[maybe_unused]] const Ice& 
         }
         return any;
     };
-    // The watch alone opens no round. A change affecting a raised mesh
-    // makes a retry. The tries already counted and their
+    // Retry only for incoming water or changes affecting a raised mesh.
+    // The tries already counted and their
     // backoff stand: swaps elsewhere in the loaded grid come every few seconds
     // in a town, and must not make a navmesh that cannot be swapped cost every
     // update again.

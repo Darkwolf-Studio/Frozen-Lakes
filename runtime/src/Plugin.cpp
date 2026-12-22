@@ -2168,7 +2168,7 @@ namespace
         });
         updateCrowd(space,now);
         updateShore(space,now);
-        lake_paths::sync(space,{[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
+        lake_paths::sync(space,{!live.empty(),[](float x,float y){ return shoreSurface<lake_shore::Use::path>(x,y); },[](float x,float y) {
             const Tile at{axis(x),axis(y)};
             const auto sheet=live.find({at,1});
             return sheet!=live.end() && sheet->second.rim && sheet->second.rim->inside(at,x,y);

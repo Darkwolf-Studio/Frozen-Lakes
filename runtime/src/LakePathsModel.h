@@ -30,6 +30,17 @@ inline constexpr bool deferFirstRaise(bool hasRaised,bool moved,bool pending,boo
 // The Water triangle flag of a navmesh triangle (NVNM data).
 inline constexpr std::uint16_t waterFlag=0x200;
 inline constexpr std::uint16_t deletedFlag=0x8;
+
+// Water can stream in after the ice has settled, even in the first cell
+// with no raised neighbours. Ignore unrelated replacements on dry land.
+template<class Triangles,class Flags>
+bool arrivedOverIce(bool inside, bool changed, const Triangles& triangles, Flags flags) {
+    if(!inside || !changed) return false;
+    for(const auto& t:triangles)
+        if((flags(t)&(waterFlag|deletedFlag))==waterFlag) return true;
+    return false;
+}
+
 // How far under the ice top a dry corner still counts as the bank. Frozen
 // Lakes puts the ice top 12 units over the water (Lake::freeboard); the
 // navmesh's shore corners sit at or just under the water line.

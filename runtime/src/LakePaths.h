@@ -16,6 +16,7 @@ using Surface=std::function<std::optional<float>(float,float)>;
 // The ice as the paths ask it: where it bears an actor, where a hole is open in
 // it, and the outlines of the open holes near a box (minX, minY, maxX, maxY).
 struct Ice {
+    bool hasSheets{};
     Surface surface;
     std::function<bool(float,float)> opening;
     std::function<std::vector<std::vector<Corner>>(float,float,float,float)> outlines;
@@ -23,8 +24,7 @@ struct Ice {
 
 // Bring the navmeshes of the loaded cells of `world` in line with the ice:
 // cells near the player get their frozen bed raised, every other loaded cell
-// is put back. Call it when the set of walkable ice or the player's cell has
-// changed; it does nothing when neither has.
+// is put back. Call on each update so late arrivals can join settled ice.
 void sync(RE::TESWorldSpace* world,const Ice& ice,std::uint64_t iceGeneration);
 
 // Put every raised navmesh back, at once. Called before a loading screen,

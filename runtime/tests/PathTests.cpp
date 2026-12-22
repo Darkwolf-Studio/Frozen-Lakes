@@ -18,6 +18,12 @@ int main() {
     check(!deferFirstRaise(true,true,true,false) && !deferFirstRaise(false,true,true,true),
           "holes and settled surfaces can update");
 
+    const auto identity=[](auto f){return f;};
+    const std::vector<int> water{0,waterFlag|1}, dry{0,waterFlag|deletedFlag};
+    check(arrivedOverIce(true,true,water,identity),"late, unlinked water after the first empty listing");
+    check(!arrivedOverIce(true,true,dry,identity),"disabled water and dry terrain stay idle");
+    check(!arrivedOverIce(true,false,water,identity) && !arrivedOverIce(false,true,water,identity),
+          "unchanged or out-of-ring water does not schedule a round");
     // A strip of lake bed at z 400 between two banks at z 620. Corners 0-3
     // are the west bank, 4-7 the bed, 8-11 the east bank. The water is at 600
     // and the ice top at 612 over x in [0, 1000).
