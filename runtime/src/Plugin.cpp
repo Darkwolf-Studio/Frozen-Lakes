@@ -1072,7 +1072,11 @@ namespace
         const auto* bank=lake_edges::find(currentWorld,h.tile);
         const auto site=lake_holes::siteAt(bank,0,h.tile,pos.x,pos.y);
         const Patch fine{h.tile,1};
-        if(site.clearance<soleClearance(pc) || pending.contains(fine)) {
+        const auto incoming=pending.find(fine);
+        const bool fits=site.clearance>=soleClearance(pc);
+        if(fits && incoming!=pending.end() && walker.owed.waitForSheet(event,
+            !incoming->second.underfoot && !incoming->second.ref.rim,h.tile.x,h.tile.y,seconds)) return;
+        if(!fits || incoming!=pending.end()) {
             walker.owed.clear();
             pressure.deferBreak();
             return;

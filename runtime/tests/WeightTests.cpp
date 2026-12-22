@@ -67,6 +67,26 @@ int main() {
     // A break earned by an actor waits for its sheet to be split: a landing on
     // the tile it hit, a stride's wherever the walker goes, neither for ever
     // and neither once the danger is 0.
+    // A landing while a coarse sheet splits must not disappear on a pending
+    // fine tile, or turn into a stride when the actor moves within that tile.
+    for(float dx : {0.f,3.f}) {
+        Tracker step;
+        Owed landing;
+        const auto hit=step.stepLoad(0,0,1.,1.f,100.f,low,false,1.f);
+        CHECK(hit==Result::landing);
+        landing.owe(hit,8,0,1.,5.);
+        CHECK(step.stepLoad(0,0,1.1,1.f,0,low,false,1.f)==Result::none);
+        CHECK(landing.waitForSheet(landing.due(8,0,1.1,1.f),true,8,0,1.1));
+        CHECK(step.stepLoad(dx,0,1.2,1.f,0,low,false,1.f)==Result::none);
+        CHECK(landing.due(8,0,1.2,1.f)==Result::landing);
+        CHECK(!landing.waitForSheet(hit,false,8,0,1.2));
+        CHECK(!landing.waitForSheet(Result::walk,true,8,0,1.2));
+        CHECK(landing.due(8,0,6.05,1.f)==Result::none);
+        CHECK(landing.waitForSheet(hit,true,8,0,7.));
+        CHECK(landing.due(9,0,7.1,1.f)==Result::none);
+        CHECK(landing.waitForSheet(hit,true,8,0,8.));
+        CHECK(landing.due(8,0,8.1,0.f)==Result::none);
+    }
     Owed owed;
     CHECK(owed.due(8, 0, 0., 1.f) == Result::none);
     owed.owe(Result::landing, 8, 0, 0., 5.);

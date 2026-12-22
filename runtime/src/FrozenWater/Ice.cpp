@@ -25,6 +25,7 @@ namespace
     constexpr float kCellSize = 4096.0f;
     constexpr std::uint32_t kStateSlices = 2;
     constexpr std::uint32_t kLightingTechniqueStart = 0x4800002D;
+    constexpr std::uint32_t kInputEnb = 1024;  // InputEnb in IcePiece.hlsl
 
     struct Field
     {
@@ -103,6 +104,7 @@ namespace
     float gShoreLow = 0.0f;
     float gShoreHigh = 0.0f;
     bool gShoreActive = false;
+    const RE::TESWorldSpace* gPieceWorld = nullptr;
     std::unordered_map<std::int64_t, std::uint64_t> gPieceCells;  // the cells a Frozen Lakes piece was last drawn in, and when
 
     std::int64_t CellKey(std::int32_t a_x, std::int32_t a_y)
@@ -192,13 +194,12 @@ namespace
         auto* data = RE::TESDataHandler::GetSingleton();
         if (!data)
             return;
-        if (!GetModuleHandleW(L"po3_Tweaks"))
-            SKSE::log::error("powerofthree's Tweaks is not installed (Nexus 51073): water records are told apart by their names, so hot springs and marshes freeze like lakes without it");
-        std::size_t open = 0, flowing = 0;
+        std::size_t open = 0, flowing = 0, unnamed = 0;
         for (auto* water : data->GetFormArray<RE::TESWaterForm>()) {
             if (!water)
                 continue;
             const std::string editorId = EditorId(water);
+            unnamed += editorId.empty();
             const auto kind = WaterKind::Of({ .editorId = editorId,
                 .speed = std::hypot(water->linearVelocity.x, water->linearVelocity.y),
                 .hasFlowmap = water->flags.any(RE::TESWaterForm::Flag::kEnableFlowmap),
@@ -207,6 +208,8 @@ namespace
             open += !kind.freezes;
             flowing += kind.current > 0.0f;
         }
+        if (unnamed)
+            SKSE::log::warn("{} water records lack editor IDs. Their ice appearance uses physical water properties only. powerofthree's Tweaks enables name-based classification.", unnamed);
         SKSE::log::info("{} water types: {} never freeze, {} flow", gKinds.size(), open, flowing);
     }
 
@@ -339,7 +342,7 @@ namespace
         gShoreLow = std::numeric_limits<float>::max();
         gShoreHigh = std::numeric_limits<float>::lowest();
         auto* camera = RE::Main::WorldRootCamera();
-        if (!camera || gInterior || gField.active <= 0.0f) {
+        if (!camera || !gPieceWorld || gField.active <= 0.0f) {
             gShore.cells = {};
             // No collar is drawn now, whatever the buffer still holds
             static_cast<void>(UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)));
@@ -362,15 +365,16 @@ namespace
                 const bool lakeIce = seen != gPieceCells.end() && now - seen->second < 10000;
                 const float cover = lakeIce ? std::clamp(ice.cover * 4.0f, 0.0f, 1.0f) : 0.0f;
                 gShore.cells[i] = { cover, ice.snow / kSnowRange, ice.wet, climb * (1.0f - 0.6f * ice.wet) };
+                // IceShore clips by the pixel's own cell height before interpolating cover from its neighbours.
+                if (cover <= 0.0f)
+                    continue;
                 const auto height = gMap.WaterHeight(cellX, cellY);
                 if (!height)
                     continue;
                 gShore.heights[i] = *height;
-                if (cover > 0.0f) {
-                    gShoreActive = true;
-                    gShoreLow = std::min(gShoreLow, *height);
-                    gShoreHigh = std::max(gShoreHigh, *height);
-                }
+                gShoreActive = true;
+                gShoreLow = std::min(gShoreLow, *height);
+                gShoreHigh = std::max(gShoreHigh, *height);
             }
         }
         // A collar not sent is not drawn this frame: the next one sends it again
@@ -381,11 +385,17 @@ namespace
     void UpdateFrame()
     {
         const std::uint64_t now = GetTickCount64();
-        if (now - gLastFrame < 8)
-            return;
-        gLastFrame = now;
         auto* tes = RE::TES::GetSingleton();
         const bool interior = tes && tes->interiorCell;
+        // Cell coordinates repeat across worldspaces, even where two share a climate map.
+        const auto* world = tes && !interior ? tes->GetRuntimeData2().worldSpace : nullptr;
+        if (world != gPieceWorld) {
+            gPieceCells.clear();
+            gPieceWorld = world;
+        } else if (now - gLastFrame < 8 && interior == gInterior) {
+            return;
+        }
+        gLastFrame = now;
         gStateChanged |= std::exchange(gInterior, interior) != interior;
         const bool mapChanged = gMap.Update(gSettings.warmth, gKinds);
         gStateChanged |= gSettings.followClimate && mapChanged;
@@ -620,20 +630,29 @@ namespace
         const auto& middle = a_pass->geometry->worldBound.center;
         data[0] = { gPiece == Piece::Cracked ? 1.0f : 0.0f, middle.x, middle.y, 0.0f };
         NewIce(a_pass->geometry, std::span<std::array<float, 4>, 4>(data.data() + 1, 4));
-        // A piece the game blends keeps its mod's own look: our draw is opaque
-        ID3D11BlendState* blend = nullptr;
-        gContext->OMGetBlendState(&blend, nullptr, nullptr);
-        D3D11_BLEND_DESC blendDesc{};
-        if (blend) {
-            blend->GetDesc(&blendDesc);
-            blend->Release();
+        // During replay the opaque blend state is still pending at SetupGeometry. The device can still hold the previous
+        // draw's blend state, so check the piece itself here. A fracture decal keeps its own blending.
+        if (gReplaying) {
+            const auto& alpha = a_pass->geometry->GetGeometryRuntimeData().alphaProperty;
+            if (alpha && alpha->GetAlphaBlending())
+                return false;
+        } else {
+            ID3D11BlendState* blend = nullptr;
+            gContext->OMGetBlendState(&blend, nullptr, nullptr);
+            if (blend) {
+                D3D11_BLEND_DESC blendDesc{};
+                blend->GetDesc(&blendDesc);
+                blend->Release();
+                if (blendDesc.RenderTarget[0].BlendEnable)
+                    return false;
+            }
         }
-        // Nor does one whose field or own data could not be sent
-        if (blendDesc.RenderTarget[0].BlendEnable || !gFieldUploaded || !UpdateBuffer(gPieceBuffer, data.data(), sizeof(data)))
+        if (!gFieldUploaded || !UpdateBuffer(gPieceBuffer, data.data(), sizeof(data)))
             return false;
         const bool behind = gReplaying && gHaveBehind;
         gFrame.inputs = (gPieceAlphaTest ? WaterTechnique::kAlphaTest : 0) | (behind ? WaterTechnique::kBehind : 0) | (gPieceShadow ? WaterTechnique::kShadowMask : 0);
         gFrame.inputs |= behind && gPrepassDepth ? WaterTechnique::kPrepassDepth : 0;
+        gFrame.inputs |= gEnb ? kInputEnb : 0;
         return UploadFrame();
     }
 

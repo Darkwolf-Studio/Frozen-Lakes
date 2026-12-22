@@ -84,6 +84,13 @@ struct Owed {
             (event == Result::landing && (x != tileX || y != tileY)))) event = Result::none;
         return event;
     }
+    // A replacement sheet has no break of its own. Keep the original deadline
+    // and impact tile while it streams in. A queued rim already owns its hit.
+    bool waitForSheet(Result what, bool intact, int tileX, int tileY, double now) {
+        if (!intact || what != Result::landing) return false;
+        owe(what, tileX, tileY, now, 5.);
+        return true;
+    }
     void clear() { event = Result::none; }
 };
 

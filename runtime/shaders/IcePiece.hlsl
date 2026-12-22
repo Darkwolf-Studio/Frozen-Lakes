@@ -48,6 +48,7 @@ static const uint InputAlphaTest = 16;
 static const uint InputBehind = 32;
 static const uint InputShadowMask = 64;
 static const uint InputPrepassDepth = 512;
+static const uint InputEnb = 1024;
 
 SamplerState DiffuseSampler : register(s0);
 Texture2D<float4> DiffuseTex : register(t0);
@@ -71,6 +72,7 @@ cbuffer FrozenWaterPiece : register(b10)
 #define ICE_WORKING_COLOR(color) (color)
 #define ICE_GROUND_SNOW_COLOR(ground, kind) ToLinear(ground)
 #define ICE_PIECE_DATA(index) PieceData[index]
+#define ICE_FIXED_PLATES ((FrameInputs & InputEnb) != 0)
 
 float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
 float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
@@ -170,9 +172,9 @@ PS_OUTPUT main(PS_INPUT input)
     float4 shadowMask = 1.0;
     [branch] if (FrameInputs & InputShadowMask)
         shadowMask = ShadowMaskTex.Load(int3(input.Position.xy, 0));
-    // The game made its shadow mask at the bed, the pieces being out of its depth: true at the ice only where the bed lies close under it,
-    // so it fades out over a metre of water and the bed's own shading never lands on the ice
-    shadowMask = lerp(1.0, shadowMask, saturate(1.0 - behindPath));
+    // Fade the bed's shadow over a metre of water. The opaque fallback has no bed depth to measure, so keep the game's mask.
+    if (FrameInputs & InputBehind)
+        shadowMask = lerp(1.0, shadowMask, saturate(1.0 - behindPath));
 
     const float sunCos = saturate(dot(ice.normal, sunDirection));
     // The game's own point lights, as its Lighting pass falls them off: (1 - (d / r)^2) in gamma

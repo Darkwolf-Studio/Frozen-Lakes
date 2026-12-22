@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Walking paths over frozen water, the part that needs no game: which navmesh
@@ -16,6 +18,15 @@
 // actors walk across; the triangle count, order and links stay the same, so
 // every neighbouring navmesh still links to the same triangle indices.
 namespace lake_paths {
+// A path request can outlive removal from the cell. A detached mesh
+// must keep its identity until its retirement list is the sole owner.
+inline constexpr bool mayForgetIdentity(std::uint32_t owners) { return owners==1; }
+// Never defer taking an existing raise off an opening. During the initial
+// stream there is no raised mesh to restore, and partial sheets are transient.
+inline constexpr bool deferFirstRaise(bool hasRaised,bool moved,bool pending,bool settled) {
+    return !hasRaised && moved && pending && !settled;
+}
+
 // The Water triangle flag of a navmesh triangle (NVNM data).
 inline constexpr std::uint16_t waterFlag=0x200;
 inline constexpr std::uint16_t deletedFlag=0x8;
@@ -344,6 +355,60 @@ inline std::optional<float> stepBetween(const Corner& a,const Corner& b,const Co
     }
     return step;
 }
+
+// Compare successive listings by form ID. A mesh that attaches or detaches
+// changes the far side of a link just as a replacement of that mesh can.
+template<class Seen,class Live,class Identify>
+std::unordered_set<std::uint32_t> changedMeshes(std::unordered_map<std::uint32_t,Seen>& previous,
+        const std::unordered_map<std::uint32_t,Live>& loaded,Identify identify) {
+    std::unordered_set<std::uint32_t> changed;
+    for(const auto& [id,mesh]:loaded) {
+        const auto now=identify(mesh);
+        const auto [last,added]=previous.try_emplace(id,now);
+        if(!added && last->second==now) continue;
+        last->second=now;
+        changed.insert(id);
+    }
+    std::erase_if(previous,[&](const auto& item){
+        if(loaded.contains(item.first)) return false;
+        changed.insert(item.first);
+        return true;
+    });
+    return changed;
+}
+
+// Keep the targets named by portals even while absent, and the owners of
+// edges that met unlinked borders in the last plan. A replacement can remove
+// the very edge that would otherwise tell us to revisit that plan.
+struct LinkWatch {
+    std::unordered_set<std::uint32_t> targets;
+    std::vector<std::array<Corner,2>> unlinked;
+    float minX{},minY{},maxX{},maxY{};
+    void track(bool linked,std::uint32_t to,const std::array<Corner,2>& edge) {
+        if(linked) { targets.insert(to); return; }
+        if(unlinked.empty()) {
+            minX=maxX=edge[0].x;
+            minY=maxY=edge[0].y;
+        }
+        for(const auto& v:edge) {
+            minX=std::min(minX,v.x); maxX=std::max(maxX,v.x);
+            minY=std::min(minY,v.y); maxY=std::max(maxY,v.y);
+        }
+        unlinked.push_back(edge);
+    }
+    bool affected(const std::unordered_set<std::uint32_t>& changed) const {
+        return std::ranges::any_of(targets,[&](auto id){ return changed.contains(id); });
+    }
+    // A new edge can also meet an unlinked border for the first time.
+    bool meets(const std::array<Corner,2>& edge) const {
+        // A newly attached cell can bring many edges far from this mesh.
+        if(std::max(edge[0].x,edge[1].x)<minX-besideReach || std::min(edge[0].x,edge[1].x)>maxX+besideReach ||
+           std::max(edge[0].y,edge[1].y)<minY-besideReach || std::min(edge[0].y,edge[1].y)>maxY+besideReach) return false;
+        return std::ranges::any_of(unlinked,[&](const auto& side){
+            return stepBetween(side[0],side[1],edge[0],edge[1]).has_value();
+        });
+    }
+};
 
 // An edge at the border of this navmesh, and every border edge of another that
 // may lie beside it, as those navmeshes stand now. The game records one far

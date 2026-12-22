@@ -12,6 +12,12 @@ static void check(bool result, const char* name) {
 }
 
 int main() {
+    check(!mayForgetIdentity(7) && !mayForgetIdentity(2),"keep the ID for every outstanding path search");
+    check(mayForgetIdentity(1),"retire the old ID with the last private owner");
+    check(deferFirstRaise(false,true,true,false),"do not replan every partial sheet while loading");
+    check(!deferFirstRaise(true,true,true,false) && !deferFirstRaise(false,true,true,true),
+          "holes and settled surfaces can update");
+
     // A strip of lake bed at z 400 between two banks at z 620. Corners 0-3
     // are the west bank, 4-7 the bed, 8-11 the east bank. The water is at 600
     // and the ice top at 612 over x in [0, 1000).
@@ -250,6 +256,38 @@ int main() {
     linked=p;
     closeLinks(raisedSide,north,linked,{{0,0,true,{}}});
     check(!linked.walks(0),"a link to a navmesh that is not loaded stays closed");
+    // The player and ice stay put. Each listing is one watch tick. A change
+    // of the far side alone must reopen or close the cached route.
+    {
+        constexpr std::uint32_t nearID=0xFE28A, farID=0x10FC45;
+        std::unordered_map<std::uint32_t,int> prior, live{{nearID,1}};
+        const auto changes=[&]{ return changedMeshes(prior,live,[](int version){ return version; }); };
+        changes();
+        LinkWatch watch;
+        watch.track(true,farID,shelfRaised);
+        check(!watch.meets(shelfEdge),"a portal ignores overlapping edges from unrelated meshes");
+        check(changes().empty(),"a still absent neighbour does not force a retry");
+        live.emplace(42,1);
+        check(!watch.affected(changes()),"an unrelated arrival leaves the plan alone");
+        live.emplace(farID,1);
+        check(watch.affected(changes()),"a portal target loading late wakes the plan");
+        linked=p;
+        closeLinks(raisedSide,north,linked,{{0,0,true,{shelfRaised}}});
+        check(linked.walks(0) && changes().empty(),"a late matching edge opens the route once");
+        ++live[farID];
+        check(watch.affected(changes()),"a replacement losing the matching edge wakes the old neighbour");
+        linked=p;
+        closeLinks(raisedSide,north,linked,{{0,0,true,{}}});
+        check(!linked.walks(0),"losing the far edge closes the route");
+        live.erase(farID);
+        check(watch.affected(changes()) && changes().empty(),"a disappearing target is reported exactly once");
+        live.emplace(farID,2);
+        check(watch.affected(changes()),"the same object returning after a gap is an arrival");
+        LinkWatch shore;
+        shore.track(false,0,shelfRaised);
+        check(shore.meets(shelfEdge) && !shore.meets({Corner{0,0,612},Corner{0,100,612}}),
+              "only a new edge beside an unlinked border affects that border");
+    }
     linked=p;
     closeLinks(raisedSide,north,linked,{{0,0,false,{}}});
     check(linked.walks(0),"a shore edge with nothing beside it is no link");

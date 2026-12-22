@@ -352,7 +352,19 @@ namespace FrozenWater
 				float2 drift = sideways * rsqrt(max(1.0 - dot(sideways, sideways), 0.05));
 
 				// Bent by slow waves, or the long cracks would run dead straight; the noise textures would fray them
-				const Plate plate = FindPlate(position + 1.8 * sin(position.yx * float2(0.29, 0.34) + float2(0.4, 2.1)));
+				Plate plate;
+#if defined(ICE_FIXED_PLATES)
+				// Under ENB the per-plate mapping scatters cracks and bubbles into bright 2x2 blocks.
+				// Sample both fields in continuous world UVs and use their baked cracks alone.
+				[branch] if (ICE_FIXED_PLATES)
+				{
+					plate.turn = float2(1.0, 0.0);
+					plate.offset = 0.0;
+					plate.toCrack = float2(PlateSize, 0.0);
+				}
+				else
+#endif
+					plate = FindPlate(position + 1.8 * sin(position.yx * float2(0.29, 0.34) + float2(0.4, 2.1)));
 				const float2 plateUv = ToTile(uv, plate.turn) + plate.offset;
 				const float2 plateDx = ToTile(uvDx, plate.turn), plateDy = ToTile(uvDy, plate.turn);
 				const float2 plateFineDx = ToTile(fineDx, plate.turn), plateFineDy = ToTile(fineDy, plate.turn);
