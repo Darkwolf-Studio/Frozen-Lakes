@@ -7,7 +7,7 @@
 #include <vector>
 
 /** @brief A zlib stream (RFC 1950 / 1951) unpacked: what a plugin file's compressed records hold. Game-free; the decoder is the plain
- * canonical-Huffman walk of the deflate format, one bit at a time, which is enough for the few thousand land records read once. */
+ * canonical-Huffman walk with a short-code lookup for the common case. */
 namespace Inflate
 {
     namespace Detail
@@ -39,6 +39,9 @@ namespace Inflate
 
         struct Huffman
         {
+            static constexpr int kFastBits = 9;
+            // Low four bits hold the length (zero means use the full walk), the rest hold the symbol.
+            std::array<std::uint16_t, 1u << kFastBits> fast;
             std::array<std::uint16_t, 16> count{};
             std::vector<std::uint16_t> symbol;
 
@@ -61,11 +64,41 @@ namespace Inflate
                 for (std::size_t i = 0; i < a_lengths.size(); ++i)
                     if (a_lengths[i] != 0)
                         symbol[offset[a_lengths[i]]++] = static_cast<std::uint16_t>(i);
+                // The symbols are in canonical order. Reverse each short code for the low-bit-first buffer
+                // and fill every possible suffix. Incomplete trees and longer codes still use the walk.
+                fast.fill(0);
+                unsigned code = 0, index = 0;
+                for (unsigned length = 1; length <= kFastBits; ++length) {
+                    code <<= 1;
+                    for (unsigned i = 0; i < count[length]; ++i, ++code, ++index) {
+                        unsigned reversed = 0;
+                        for (unsigned bit = 0; bit < length; ++bit)
+                            reversed = (reversed << 1) | ((code >> bit) & 1u);
+                        const auto entry = static_cast<std::uint16_t>((symbol[index] << 4) | length);
+                        for (unsigned slot = reversed; slot < fast.size(); slot += 1u << length)
+                            fast[slot] = entry;
+                    }
+                }
                 return true;
             }
 
             int Decode(Bits& a_bits) const
             {
+                if (a_bits.count < kFastBits && a_bits.at + 2 <= a_bits.in.size()) {
+                    const unsigned next = a_bits.in[a_bits.at] | (a_bits.in[a_bits.at + 1] << 8);
+                    a_bits.buffer |= next << a_bits.count;
+                    a_bits.at += 2;
+                    a_bits.count += 16;
+                }
+                if (a_bits.count >= kFastBits) {
+                    const unsigned entry = fast[a_bits.buffer & (fast.size() - 1)];
+                    if (entry) {
+                        const int length = static_cast<int>(entry & 15u);
+                        a_bits.buffer >>= length;
+                        a_bits.count -= length;
+                        return static_cast<int>(entry >> 4);
+                    }
+                }
                 int code = 0, first = 0, index = 0;
                 for (std::size_t length = 1; length < count.size(); ++length) {
                     code |= static_cast<int>(a_bits.Take(1));
@@ -131,6 +164,8 @@ namespace Inflate
             if (bits.broken)
                 return false;
             if (type == 0) {
+                // A stored block starts on a byte boundary. Return any whole bytes prefetched by Decode.
+                bits.at -= static_cast<std::size_t>(bits.count / 8);
                 bits.buffer = 0;
                 bits.count = 0;
                 if (bits.at + 4 > bits.in.size())

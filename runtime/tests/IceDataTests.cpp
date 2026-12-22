@@ -127,6 +127,12 @@ int main() {
     CHECK(!Inflate::Zlib(kPackedText, out, 100));
     out.clear();
     CHECK(!Inflate::Zlib(std::span(kPackedText, 60), out, 1 << 16));
+    // Two fixed blocks separated by an empty stored block (zlib Z_SYNC_FLUSH).
+    // The short-code lookup reads ahead into the next block's byte-aligned length.
+    constexpr std::uint8_t flushed[]{ 0x78, 0x01, 0x9A, 0x30, 0x11, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x4B, 0x4C, 0x4A, 0x06, 0x00, 0x07, 0x63, 0x02, 0x48 };
+    CHECK(Inflate::Zlib(flushed, out, 5));
+    CHECK(out == std::vector<std::uint8_t>({ 0x90, 0x91, 'a', 'b', 'c' }));
+    CHECK(!Inflate::Zlib(std::span(flushed, 7), out, 5));
 
     // A plugin's exterior cells of one world: a plain cell with water and its land, a packed cell with no Has Water flag and a land in a
     // group labelled for another cell after it, and a cell of another world left out
@@ -164,6 +170,20 @@ int main() {
         return out;
     };
     const std::string tes4 = record("TES4", 0, 0, field("HEDR", std::string(12, '\0')));
+    // A CELL header straddles the first 64 KiB read, followed by a LAND record too large
+    // for the window, then another CELL. All reads stay within the world group.
+    const std::string gap = record("REFR", 0, 0, std::string(65536 - 24 - 10, '\0'));
+    const std::string largeLand = record("LAND", 0, 0x102, field("VTXT", std::string(65535, '\0')) + field("VHGT", heights));
+    const std::string boundary = tes4 + group(0x444C5257, 0, group(0x3C, 1, gap + plain + group(0x101, 6, largeLand) + packed));
+    std::istringstream across(boundary);
+    EspCells::Cells readBack;
+    CHECK(EspCells::ReadWorld(across, 0x3C, same, readBack));
+    CHECK(readBack.size() == 2 && readBack.at(EspCells::Key(2, -1)).lowestLand == first.lowestLand);
+    CHECK(readBack.at(EspCells::Key(-3, 7)).water == second.water);
+    std::istringstream cut(boundary.substr(0, boundary.size() - packed.size() + 12));
+    readBack.clear();
+    CHECK(EspCells::ReadWorld(cut, 0x3C, same, readBack));
+    CHECK(readBack.size() == 1 && readBack.at(EspCells::Key(2, -1)).lowestLand == first.lowestLand);
     std::istringstream emptyGroup(tes4 + group(0x444C5257, 0, record("WRLD", 0, 0x3C, "") + bare("GRUP", 0)));
     EspCells::Cells stopped;
     CHECK(!EspCells::ReadWorld(emptyGroup, 0x3C, same, stopped) && stopped.empty());

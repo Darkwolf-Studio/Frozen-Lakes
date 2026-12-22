@@ -63,7 +63,36 @@ namespace EspCells
             return a_file.gcount() == static_cast<std::streamsize>(a_size);
         }
 
-        inline std::optional<Header> HeaderAt(std::istream& a_file, std::uint64_t a_at)
+        // Within a selected world, thousands of small records follow each other closely. Keep one
+        // bounded window there, leaving the sparse top-level group probes as direct reads.
+        struct Window
+        {
+            std::istream& file;
+            std::uint64_t end;
+            std::vector<char> bytes = std::vector<char>(64 * 1024);
+            std::uint64_t start = 0;
+            std::size_t valid = 0;
+        };
+
+        inline bool Read(Window& a_window, std::uint64_t a_at, void* a_out, std::size_t a_size)
+        {
+            if (a_at > a_window.end || a_size > a_window.end - a_at)
+                return false;
+            if (!a_size || a_size > a_window.bytes.size())
+                return Read(a_window.file, a_at, a_out, a_size);
+            if (a_at < a_window.start || a_at + a_size > a_window.start + a_window.valid) {
+                const auto wanted = std::min<std::uint64_t>(a_window.bytes.size(), a_window.end - a_at);
+                Read(a_window.file, a_at, a_window.bytes.data(), static_cast<std::size_t>(wanted));
+                a_window.start = a_at;
+                a_window.valid = static_cast<std::size_t>(a_window.file.gcount());
+                if (a_window.valid < a_size)
+                    return false;
+            }
+            std::memcpy(a_out, a_window.bytes.data() + (a_at - a_window.start), a_size);
+            return true;
+        }
+
+        inline std::optional<Header> HeaderAt(auto& a_file, std::uint64_t a_at)
         {
             std::array<std::uint32_t, 6> raw{};
             if (!Read(a_file, a_at, raw.data(), kHeaderSize))
@@ -80,7 +109,7 @@ namespace EspCells
         }
 
         // A record's fields, unpacked when the record is compressed
-        inline std::optional<std::vector<std::uint8_t>> Fields(std::istream& a_file, std::uint64_t a_at, const Header& a_record)
+        inline std::optional<std::vector<std::uint8_t>> Fields(Window& a_file, std::uint64_t a_at, const Header& a_record)
         {
             constexpr std::uint32_t mostBytes = 1u << 24;
             if (a_record.size > mostBytes)
@@ -95,6 +124,8 @@ namespace EspCells
                 return std::nullopt;
             std::memcpy(&unpacked, data.data(), 4);
             std::vector<std::uint8_t> out;
+            // Avoid repeated growth on ordinary records without trusting a large size from the file.
+            out.reserve(std::min<std::uint32_t>(unpacked, 64 * 1024));
             if (unpacked > mostBytes || !Inflate::Zlib(std::span(data).subspan(4), out, unpacked) || out.size() != unpacked)
                 return std::nullopt;
             return out;
@@ -148,7 +179,7 @@ namespace EspCells
 
         struct Walk
         {
-            std::istream& file;
+            Window file;
             const std::function<std::uint32_t(std::uint32_t)>& runtime;
             Cells& cells;
             std::optional<std::int64_t> cell;  // the exterior cell whose children follow
@@ -244,7 +275,7 @@ namespace EspCells
                         return false;
                     // A world's children follow its record, labelled with its form
                     if (record->type == Tag("GRUP") && record->id == 1 && a_runtime(record->flags) == a_world) {
-                        Walk walk{ .file = a_file, .runtime = a_runtime, .cells = a_cells, .cell = std::nullopt };
+                        Walk walk{ .file = { a_file, *next }, .runtime = a_runtime, .cells = a_cells, .cell = std::nullopt };
                         walk.Group(inside + kHeaderSize, *next);
                     }
                     inside = *next;
