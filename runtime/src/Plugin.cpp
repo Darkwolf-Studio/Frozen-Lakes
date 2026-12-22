@@ -2254,7 +2254,7 @@ namespace
                 for(const auto& at:sheet->second.rim->aperture) outline.push_back({(tx+at.x)*spacing,(ty+at.y)*spacing,0.f});
             }
             return out;
-        }},iceGeneration);
+        },std::ranges::any_of(live,[](const auto& entry){return entry.second.rim!=nullptr;})},iceGeneration);
     }
     void CALLBACK queueTick(PTP_CALLBACK_INSTANCE,void*,PTP_TIMER) {
         const auto epoch=generation.load();

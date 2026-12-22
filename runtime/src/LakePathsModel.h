@@ -190,6 +190,24 @@ inline constexpr float linkReach=bankReach;
 // still lie beside each other. Linked edges of Ilinalta's navmeshes lie on one
 // line within 3 units.
 inline constexpr float besideReach=8.f;
+
+// A broad-phase test for all border edges of one loaded mesh. Heights
+// deliberately stay out of this test. A neighbouring mesh may still need
+// to rise to the same level, or be a bridge above the ice.
+struct BorderBounds {
+    float left=std::numeric_limits<float>::infinity(), bottom=left;
+    float right=-left, top=right;
+    void add(const std::array<Corner,2>& edge) {
+        for(const auto& v:edge) {
+            left=std::min(left,v.x); right=std::max(right,v.x);
+            bottom=std::min(bottom,v.y); top=std::max(top,v.y);
+        }
+    }
+    bool nearEdge(float x0,float y0,float x1,float y1) const {
+        return right>=x0-besideReach && left<=x1+besideReach &&
+               top>=y0-besideReach && bottom<=y1+besideReach;
+    }
+};
 inline constexpr float besideOverlap=1.f;
 // How far off its parent's plane a corner of a cut piece may lie.
 inline constexpr float pieceReach=8.f;

@@ -248,7 +248,7 @@ namespace {
                 const Corner from{pos.x,pos.y,pos.z}, to{end.x,end.y,end.z};
                 if(!pursuitSpan(from,to,gap,ice.surface)) continue;
                 // Catch a sliver of an opening between surface samples too.
-                if(ice.outlines && std::ranges::any_of(ice.outlines(std::min(pos.x,end.x),std::min(pos.y,end.y),
+                if(ice.hasOpenings && ice.outlines && std::ranges::any_of(ice.outlines(std::min(pos.x,end.x),std::min(pos.y,end.y),
                     std::max(pos.x,end.x),std::max(pos.y,end.y)),[&](const auto& hole){
                         return overlaps(from,to,to,hole);
                     })) continue;
@@ -443,8 +443,13 @@ namespace {
     std::unordered_map<RE::FormID,Count> loaded;
     // The border edges of each loaded navmesh, gathered when first asked for in
     // a sync and again for one that was swapped.
-    struct Border { RE::FormID mesh{}; std::array<Corner,2> edge; bool linked{}; RE::FormID to{}; };
-    std::vector<Border> borders;
+    struct Border { std::array<Corner,2> edge; bool linked{}; RE::FormID to{}; };
+    struct MeshBorders {
+        RE::FormID id{};
+        BorderBounds bounds;
+        std::vector<Border> edges;
+    };
+    std::vector<MeshBorders> borders;
     // Navmeshes linked to one whose heights just changed: each is looked at
     // again, as a link closed for a step may open now, or the other way round.
     std::unordered_set<RE::FormID> relink;
@@ -539,7 +544,12 @@ namespace {
         }
     }
     void addBorders(RE::FormID id,const RE::NavMesh* mesh) {
-        forEachBorder(mesh,[&](auto,auto,bool linked,RE::FormID to,const std::array<Corner,2>& edge){ borders.push_back({id,edge,linked,to}); });
+        auto& group=borders.emplace_back();
+        group.id=id;
+        forEachBorder(mesh,[&](auto,auto,bool linked,RE::FormID to,const std::array<Corner,2>& edge){
+            group.bounds.add(edge);
+            group.edges.push_back({edge,linked,to});
+        });
     }
     // The border of a navmesh with the edges of others beside it, as they stand
     // now; `neighbours` gets the navmeshes they are of. A neighbour is any
@@ -554,19 +564,24 @@ namespace {
             if(watch) watch->track(linked,to,edge);
             const auto [lowX,highX]=std::minmax(edge[0].x,edge[1].x);
             const auto [lowY,highY]=std::minmax(edge[0].y,edge[1].y);
-            for(const auto& behind:borders) {
-                const auto& [c,d]=behind.edge;
-                if(behind.mesh==id || std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
-                   std::max(c.y,d.y)<lowY-besideReach || std::min(c.y,d.y)>highY+besideReach) continue;
-                if(!stepBetween(edge[0],edge[1],c,d)) continue;
-                if(neighbours && (!linked || behind.mesh==to || !behind.linked || behind.to==id)) neighbours->insert(behind.mesh);
-                // A link meets only the navmesh it leads to: a bridge's border
-                // above it at the same place is no side of it.
-                if(linked && behind.mesh!=to) continue;
-                if(watch && !linked) watch->targets.insert(behind.mesh);
-                link.others.push_back(behind.edge);
+            for(const auto& group:borders) {
+                if(group.id==id || (linked && !neighbours && group.id!=to) ||
+                   !group.bounds.nearEdge(lowX,lowY,highX,highY)) continue;
+                for(const auto& behind:group.edges) {
+                    const auto& [c,d]=behind.edge;
+                    if(std::max(c.x,d.x)<lowX-besideReach || std::min(c.x,d.x)>highX+besideReach ||
+                       std::max(c.y,d.y)<lowY-besideReach || std::min(c.y,d.y)>highY+besideReach) continue;
+                    if(!stepBetween(edge[0],edge[1],c,d)) continue;
+                    if(neighbours && (!linked || group.id==to || !behind.linked || behind.to==id))
+                        neighbours->insert(group.id);
+                    // Neighbour discovery also needs inbound links. A height
+                    // check only needs the border of the actual destination.
+                    if(linked && group.id!=to) continue;
+                    if(watch && !linked) watch->targets.insert(group.id);
+                    if(!neighbours) link.others.push_back(behind.edge);
+                }
             }
-            if(linked || !link.others.empty()) out.push_back(std::move(link));
+            if(!neighbours && (linked || !link.others.empty())) out.push_back(std::move(link));
         });
         return out;
     }
@@ -617,10 +632,16 @@ namespace {
         // still brought in line: undoing the cut brings them back.
         if(!o.water && !record) return done(mesh);
         const auto none=[](float,float){ return std::optional<float>{}; };
-        Plan p=surface && *surface ? plan(o.triangles,o.corners,*surface,ice->opening,ice->outlines ? ice->outlines : noOutlines) : plan(o.triangles,o.corners,none);
+        // Both opening callbacks only read live rim pieces. With none
+        // present the intact-sheet overload keeps all support checks but
+        // avoids one hash lookup per interior and edge sample.
+        Plan p;
+        if(!surface || !*surface) p=plan(o.triangles,o.corners,none);
+        else if(!ice->hasOpenings) p=plan(o.triangles,o.corners,*surface);
+        else p=plan(o.triangles,o.corners,*surface,ice->opening,ice->outlines ? ice->outlines : noOutlines);
         LinkWatch watch;
-        if(p.valid && surface) {
-            const auto links=linksOf(id,mesh,nullptr,p.count ? &watch : nullptr);
+        if(p.valid && surface && p.count) {
+            const auto links=linksOf(id,mesh,nullptr,&watch);
             closeLinks(o.triangles,o.corners,p,links);
         }
         if(!p.valid) { warnOnce(id,"its corners are not finite"); return done(mesh); }
@@ -773,7 +794,7 @@ namespace {
         if(surface || !loaded.empty()) loaded.insert_or_assign(id,made);
         if(heights && !loaded.empty()) {
             if(!borders.empty()) {
-                std::erase_if(borders,[&](const Border& border){ return border.mesh==id; });
+                std::erase_if(borders,[&](const MeshBorders& group){ return group.id==id; });
                 addBorders(id,copy);
             }
             std::unordered_set<RE::FormID> neighbours;

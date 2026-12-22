@@ -21,6 +21,7 @@ struct Ice {
     Surface surface;
     std::function<bool(float,float)> opening;
     std::function<std::vector<std::vector<Corner>>(float,float,float,float)> outlines;
+    bool hasOpenings{true};  // conservative unless the caller has checked the active pieces
 };
 
 // Bring the navmeshes of the loaded cells of `world` in line with the ice:

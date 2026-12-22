@@ -12,6 +12,16 @@ static void check(bool result, const char* name) {
 }
 
 int main() {
+    {
+        BorderBounds b;
+        check(!b.nearEdge(0,0,10,10),"empty border groups have no neighbours");
+        b.add({Corner{-23360,-49570,612},Corner{-23350,-49520,300}});
+        check(b.nearEdge(-23342,-49512,-23000,-49500),"include the full border tolerance on both axes");
+        check(!b.nearEdge(-23341,-49512,-23000,-49500),"skip a distant border group");
+        b.add({Corner{-23600,-49680,910},Corner{-23300,-49800,610}});
+        check(b.nearEdge(-23800,-49808,-23608,-49808),"a second edge expands the bounds");
+        check(!b.nearEdge(-23800,-49809,-23608,-49809),"do not widen the step tolerance");
+    }
     check(!mayForgetIdentity(7) && !mayForgetIdentity(2),"keep the ID for every outstanding path search");
     check(mayForgetIdentity(1),"retire the old ID with the last private owner");
     check(deferFirstRaise(false,true,true,false),"do not replan every partial sheet while loading");
