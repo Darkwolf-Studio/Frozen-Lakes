@@ -65,6 +65,28 @@ namespace {
 
 int main() {
     {
+        WaterTechnique::ShoreBounds bounds;
+        if (bounds.Intersects(0, 0, 0, 5000)) return 101;
+        bounds.Add(-6, -13, 600.f);
+        bounds.Add(-4, -13, 1800.f);
+        // A patch over either cell must intersect that cell's own elevation.
+        if (!bounds.Intersects(-23360, -49570, 630, 1) ||
+            bounds.Intersects(-23360, -49570, 1800, 50) ||
+            bounds.Intersects(-14500, -49570, 600, 50) ||
+            bounds.Intersects(-18432, -49570, 600, 1000)) return 102;
+        if (!bounds.Intersects(-20480 + 64, -49152, 675 + 64, 64) ||
+            !bounds.Intersects(-24576, -53248 - 64, 555 - 64, 64) ||
+            !bounds.Intersects(-18432, -49570, 600, 2048)) return 103;
+        // A whole camera grid, including the last corner, and a subsequent thaw.
+        bounds.count = 0;
+        for(int y=-2;y<=2;++y)
+            for(int x=-2;x<=2;++x)
+                bounds.Add(x,y,1000.f*x+200.f*y);
+        if (bounds.count!=25 || !bounds.Intersects(12287,12287,2400,0)) return 104;
+        bounds.count=0;
+        if (bounds.Intersects(12287,12287,2400,0)) return 105;
+    }
+    {
         using Piece = std::array<std::array<float, 4>, 5>;
         WaterTechnique::LastUpload<Piece> cache;
         Piece sheet{};

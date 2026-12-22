@@ -109,7 +109,11 @@ namespace FrozenWater
 		float3 clear = ICE_WORKING_COLOR(surface.inscatter) * (1.0 - seen) * surface.interior.transmittance + surface.interior.color * 0.5;
 		float3 color = lerp(clear, float3(0.62, 0.73, 0.80), surface.whiteIce * 0.90);
 		color = lerp(color, float3(0.80, 0.88, 0.93), surface.seam);
-		float hit = ICE_PIECE_DATA(0).x > 0.5 ? HitCracks(worldPosition, ICE_PIECE_DATA(0).yz) : 0.0;
+		// The crack flag is constant for this draw. A ternary evaluates the
+		// entire impact pattern even on an intact sheet with FXC.
+		float hit = 0.0;
+		[branch] if (ICE_PIECE_DATA(0).x > 0.5)
+			hit = HitCracks(worldPosition, ICE_PIECE_DATA(0).yz);
 		color = lerp(color, float3(0.82, 0.90, 0.95), hit * 0.85);
 
 		LakeIce ice;

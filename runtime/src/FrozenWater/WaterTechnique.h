@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -34,6 +36,38 @@ namespace WaterTechnique
         kBehind = 32,  // a held piece, with the opaque scene and its depth behind it
         kShadowMask = 64,  // the game's shadow mask is bound at t14
         kPrepassDepth = 512  // the game's prepass depth is bound at t89
+    };
+
+    // IceShore uses the pixel's own cell to find the water plane. Keep a
+    // conservative volume around each valid plane, even during a fade.
+    struct ShoreBounds
+    {
+        static constexpr float cellSize = 4096.f;
+        static constexpr float above = 75.f, below = 45.f;  // ShoreIce.hlsli
+        struct Cell { float x, y, height; };
+        std::array<Cell, 25> cells{};
+        std::size_t count{};
+
+        void Add(std::int32_t x, std::int32_t y, float height)
+        {
+            cells[count++] = { (static_cast<float>(x) + 0.5f) * cellSize,
+                               (static_cast<float>(y) + 0.5f) * cellSize, height };
+        }
+
+        bool Intersects(float x, float y, float z, float radius) const
+        {
+            // Pad for rounding at cell borders and camera-relative coordinates.
+            const float reach = radius + 8.f;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& cell = cells[i];
+                if (std::abs(x - cell.x) > cellSize * 0.5f + reach ||
+                    std::abs(y - cell.y) > cellSize * 0.5f + reach)
+                    continue;
+                if (z - reach <= cell.height + above && z + reach >= cell.height - below)
+                    return true;
+            }
+            return false;
+        }
     };
 
     // Ice geometry arrives asynchronously. Keep snow while briefly looking away,

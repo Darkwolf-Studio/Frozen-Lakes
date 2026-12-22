@@ -23,7 +23,7 @@ namespace
     constexpr std::size_t kMaxSpellIce = 24;
     constexpr float kThicknessRange = 1.28f;
     constexpr float kSnowRange = 0.5f;
-    constexpr float kCellSize = 4096.0f;
+    constexpr float kCellSize = WaterTechnique::ShoreBounds::cellSize;
     constexpr std::uint32_t kStateSlices = 2;
     constexpr std::uint32_t kLightingTechniqueStart = 0x4800002D;
     constexpr std::uint32_t kInputEnb = 1024;  // InputEnb in IcePiece.hlsl
@@ -106,9 +106,8 @@ namespace
     };
     static_assert(sizeof(Shore) == 32 * 16);
     Shore gShore{};
-    float gShoreLow = 0.0f;
-    float gShoreHigh = 0.0f;
-    bool gShoreActive = false;
+    WaterTechnique::LastUpload<Shore> gLastShoreData;
+    WaterTechnique::ShoreBounds gShoreBounds;
     const RE::TESWorldSpace* gPieceWorld = nullptr;
     std::unordered_map<std::int64_t, WaterTechnique::ShoreVisibility> gPieceCells;
 
@@ -343,16 +342,10 @@ namespace
         constexpr float climbThin = 10.0f, climbThick = 42.0f, fullThickness = 0.35f, noWater = -1e9f;
         gShore.heights.fill(noWater);
         constexpr std::size_t cameraCell = 25;
-        gShoreActive = false;
-        gShoreLow = std::numeric_limits<float>::max();
-        gShoreHigh = std::numeric_limits<float>::lowest();
+        gShoreBounds.count = 0;
         auto* camera = RE::Main::WorldRootCamera();
-        if (!camera || !gPieceWorld || gField.active <= 0.0f) {
-            gShore.cells = {};
-            // No collar is drawn now, whatever the buffer still holds
-            static_cast<void>(UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)));
+        if (!camera || !gPieceWorld || gField.active <= 0.0f)
             return;
-        }
         const auto& eye = camera->world.translate;
         const auto cameraX = static_cast<std::int32_t>(std::floor(eye.x / kCellSize)), cameraY = static_cast<std::int32_t>(std::floor(eye.y / kCellSize));
         // The shader reads the cells round this cell, not round the camera of the frame it draws, which may have crossed into the next
@@ -377,13 +370,15 @@ namespace
                 if (!height)
                     continue;
                 gShore.heights[i] = *height;
-                gShoreActive = true;
-                gShoreLow = std::min(gShoreLow, *height);
-                gShoreHigh = std::max(gShoreHigh, *height);
+                gShoreBounds.Add(cellX, cellY, *height);
             }
         }
-        // A collar not sent is not drawn this frame: the next one sends it again
-        gShoreActive = UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore)) && gShoreActive;
+        // Fades and camera-cell changes still update the buffer. Failed maps
+        // suppress this frame's overlay and are retried at the next update.
+        if (gShoreBounds.count && !gLastShoreData.Store(gShore, [] {
+                return UpdateBuffer(gShoreBuffer, &gShore, sizeof(gShore));
+            }))
+            gShoreBounds.count = 0;
     }
 
     // Once a frame, at the first water drawn: the map and the light
@@ -708,7 +703,7 @@ namespace
             if (gReady && a_pass && a_pass->geometry && (lightingTechnique == 8 || lightingTechnique == 19)) {
                 UpdateFrame();
                 const auto& bound = a_pass->geometry->worldBound;
-                if (gShoreActive && bound.center.z - bound.radius < gShoreHigh + 75.0f && bound.center.z + bound.radius > gShoreLow - 45.0f) {
+                if (gShoreBounds.Intersects(bound.center.x, bound.center.y, bound.center.z, bound.radius)) {
                     gShorePass = a_pass;
                     gShoreSpecular = specularOut;
                     gShoreShadow = !gEnb && (gLightingDescriptor & shadowMask) != 0;
@@ -994,7 +989,8 @@ namespace
 
     bool CreateResources()
     {
-        gLastFrameData.valid = gLastPieceData.valid = false;
+        gLastFrameData.valid = gLastPieceData.valid = gLastShoreData.valid = false;
+        gShoreBounds.count = 0;
         const std::filesystem::path folder = std::filesystem::current_path() / "Data" / "SKSE" / "Plugins" / "FrozenWater";
         constexpr std::array<const char*, 5> fields{ "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds" };
         bool ok = true;

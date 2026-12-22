@@ -133,10 +133,10 @@ PS_OUTPUT main(PS_INPUT input)
     float3 worldNormal = normalize(cross(ddx(cameraRelative), ddy(cameraRelative)));
     worldNormal = dot(worldNormal, view) > 0.0 ? -worldNormal : worldNormal;
     float behindPath = FrozenWater::LakeBehindPath;
-    float3 behind = 0.0;
+    bool hasBed = false;
+    const int3 pixel = int3(input.Position.xy, 0);
     [branch] if (FrameInputs & InputBehind)
     {
-        const int3 pixel = int3(input.Position.xy, 0);
         float depth = BehindDepth.Load(pixel);
         [branch] if (FrameInputs & InputPrepassDepth)
         {
@@ -146,19 +146,22 @@ PS_OUTPUT main(PS_INPUT input)
         const float4 bed = mul(CameraViewProjInverse, float4(clipXY, depth, 1.0));
         const float beyond = length(cameraRelative) * (length(bed.xyz / bed.w) / hereDistance - 1.0);
         // Nothing but the bed lies behind a piece's pixel in that copy; a nearer depth there is no bed to show
-        [branch] if (beyond > 0.0)
-        {
+        hasBed = beyond > 0.0;
+        if (hasBed)
             behindPath = beyond / FrozenWater::UnitsPerMetre;
-            // The bed seen through ice is never sharp to the pixel, and a lone bright texel there (a sparkle of the bed's own shading) would
-            // read as a fleck on the ice: a 3 x 3 box
-            [unroll] for (int y = -1; y <= 1; ++y)
-                [unroll] for (int x = -1; x <= 1; ++x)
-                    behind += BehindTex.Load(pixel + int3(x, y, 0)).rgb;
-            behind = ToLinear(behind / 9.0);
-            behind = lerp(dot(behind, float3(0.2126, 0.7152, 0.0722)), behind, 0.82);
-        }
     }
     const FrozenWater::LakeIce ice = FrozenWater::GetLakeIce(cameraRelative, view, worldNormal, 0, behindPath);
+    // Depth still controls light attenuation. Only filter the bed's colour
+    // where some of that light can reach the eye, even through a thin edge.
+    float3 behind = 0.0;
+    [branch] if (hasBed && any(ice.through != 0.0))
+    {
+        [unroll] for (int y = -1; y <= 1; ++y)
+            [unroll] for (int x = -1; x <= 1; ++x)
+                behind += BehindTex.Load(pixel + int3(x, y, 0)).rgb;
+        behind = ToLinear(behind / 9.0);
+        behind = lerp(dot(behind, float3(0.2126, 0.7152, 0.0722)), behind, 0.82);
+    }
 
     // The light the game set for this very draw (ENB's changes to it included): the sun and the sky on what faces up, added in gamma by the
     // game, so taken linear here and matched to that sum

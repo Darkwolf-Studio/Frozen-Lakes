@@ -82,6 +82,8 @@ struct PS_INPUT
     float4 FogParam : COLOR1;  // fog colour, and its share in w
 };
 
+// This overlay tests the existing land depth with depth and stencil writes disabled.
+[earlydepthstencil]
 float4 main(PS_INPUT input) : SV_Target0
 {
     const float3 world = input.WorldPosition.xyz + FrameCamera.xyz;
@@ -93,10 +95,18 @@ float4 main(PS_INPUT input) : SV_Target0
     const float waterHeight = ShoreHeights[index / 4][index % 4];
     clip(waterHeight - NoWater * 0.5);
 
-    const float3 vertexNormal = normalize(mul((float3x3)CameraViewInverse, float3(input.ViewTBN0.z, input.ViewTBN1.z, input.ViewTBN2.z)));
-    float3 snowNormal;
-    float grain;
-    const float collar = FrozenWater::GetShoreIce(world.xy, world.z - waterHeight, vertexNormal, snowNormal, grain);
+    const float above = world.z - waterHeight;
+    // Only cells with positive cover have a water height. Below the lowest
+    // possible foot of the drift both slope and noise have zero weight.
+    float3 vertexNormal = float3(0.0, 0.0, 1.0);
+    float3 snowNormal = vertexNormal;
+    float grain = 1.0;
+    float collar = saturate((above + FrozenWater::ShoreBelow) / 20.0);
+    [branch] if (above > 19.0)
+    {
+        vertexNormal = normalize(mul((float3x3)CameraViewInverse, float3(input.ViewTBN0.z, input.ViewTBN1.z, input.ViewTBN2.z)));
+        collar = FrozenWater::GetShoreIce(world.xy, above, vertexNormal, snowNormal, grain);
+    }
     clip(collar - 0.004);
 
     const float3 sunGamma = max(DirLightColor, 0.0);
@@ -108,7 +118,7 @@ float4 main(PS_INPUT input) : SV_Target0
     [branch] if (FrameInputs & InputShadowMask)
         shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
     // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
-    const float rise = smoothstep(19.0, 40.0, world.z - waterHeight);
+    const float rise = smoothstep(19.0, 40.0, above);
     const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55 * rise));
     float3 ground = 0.0;
     [branch] if (FrozenWaterGroundSnowKind != 0)
