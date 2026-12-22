@@ -64,6 +64,23 @@ namespace {
 }
 
 int main() {
+    {
+        using Piece = std::array<std::array<float, 4>, 5>;
+        WaterTechnique::LastUpload<Piece> cache;
+        Piece sheet{};
+        unsigned writes = 0;
+        auto upload = [&] { ++writes; return true; };
+        for(int i=0;i<100;++i) if(!cache.Store(sheet,upload)) return 91;
+        if(writes!=1) return 92;
+        sheet.back()[3]=124.f;
+        if(!cache.Store(sheet,upload) || writes!=2) return 93;
+        sheet[0]={1.f,-200.f,32.f,0.f};
+        if(cache.Store(sheet,[]{return false;})) return 94;
+        if(!cache.Store(sheet,upload) || writes!=3) return 95;
+        sheet[0][1]+=1.f;
+        if(!cache.Store(sheet,upload) || writes!=4) return 96;
+        if(!cache.Store(Piece{},upload) || writes!=5) return 97;
+    }
     WaterTechnique::ShoreVisibility bank;
     if (bank.Coverage(20000)!=0.0f) return 80;
     bank.Seen(20000);

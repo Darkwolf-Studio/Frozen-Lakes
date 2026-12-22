@@ -17,6 +17,7 @@ namespace
     constexpr UINT kFrameSlot = 13;
     constexpr UINT kPieceSlot = 10;
     constexpr UINT kShoreSlot = 8;
+    static_assert(kFieldSlot == kShoreSlot + 1 && kPieceSlot == kShoreSlot + 2);
     constexpr UINT kViews = 7;
     constexpr UINT kBoundViews = kViews + 3;  // and the scene behind a piece: its colour, its depth and the game's prepass depth, t87-t89
     constexpr std::size_t kMaxSpellIce = 24;
@@ -54,6 +55,9 @@ namespace
         std::array<float, 4> camera{};  // the place the game's positions are taken from, as the renderer holds it
     };
     static_assert(sizeof(Frame) == 96);
+    using PieceData = std::array<std::array<float, 4>, 5>;
+    WaterTechnique::LastUpload<Frame> gLastFrameData;
+    WaterTechnique::LastUpload<PieceData> gLastPieceData;
 
     Ice::Settings gSettings;
     WaterKinds gKinds;
@@ -470,7 +474,7 @@ namespace
         gContext->RSGetViewports(&viewports, &viewport);
         if (viewports == 1 && viewport.Width > 0.0f && viewport.Height > 0.0f)
             linear.screen = { viewport.TopLeftX, viewport.TopLeftY, 1.0f / viewport.Width, 1.0f / viewport.Height };
-        return UpdateBuffer(gFrameBuffer, &linear, sizeof(linear));
+        return gLastFrameData.Store(linear, [&] { return UpdateBuffer(gFrameBuffer, &linear, sizeof(linear)); });
     }
 
     // What the game had bound in the slots our draw takes, put back right after it
@@ -482,7 +486,7 @@ namespace
         UINT instanceCount = D3D11_SHADER_MAX_INTERFACES;
         std::array<ID3D11ShaderResourceView*, kBoundViews> views{};
         ID3D11SamplerState* sampler = nullptr;
-        std::array<ID3D11Buffer*, 4> buffers{};  // b9, b10, b13, b8
+        std::array<ID3D11Buffer*, 4> buffers{};  // b8, b9, b10, b13
         ID3D11BlendState* blend = nullptr;
         std::array<float, 4> factor{};
         UINT mask = 0;
@@ -495,10 +499,8 @@ namespace
             instanceCount = std::min<UINT>(instanceCount, D3D11_SHADER_MAX_INTERFACES);
             gContext->PSGetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
             gContext->PSGetSamplers(kSamplerSlot, 1, &sampler);
-            gContext->PSGetConstantBuffers(kFieldSlot, 1, &buffers[0]);
-            gContext->PSGetConstantBuffers(kPieceSlot, 1, &buffers[1]);
-            gContext->PSGetConstantBuffers(kFrameSlot, 1, &buffers[2]);
-            gContext->PSGetConstantBuffers(kShoreSlot, 1, &buffers[3]);
+            gContext->PSGetConstantBuffers(kShoreSlot, 3, buffers.data());
+            gContext->PSGetConstantBuffers(kFrameSlot, 1, &buffers[3]);
             gContext->OMGetBlendState(&blend, factor.data(), &mask);
             gContext->OMGetDepthStencilState(&depth, &stencil);
         }
@@ -508,10 +510,8 @@ namespace
             gContext->PSSetShader(shader, instanceCount ? instances.data() : nullptr, instanceCount);
             gContext->PSSetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
             gContext->PSSetSamplers(kSamplerSlot, 1, &sampler);
-            gContext->PSSetConstantBuffers(kFieldSlot, 1, &buffers[0]);
-            gContext->PSSetConstantBuffers(kPieceSlot, 1, &buffers[1]);
-            gContext->PSSetConstantBuffers(kFrameSlot, 1, &buffers[2]);
-            gContext->PSSetConstantBuffers(kShoreSlot, 1, &buffers[3]);
+            gContext->PSSetConstantBuffers(kShoreSlot, 3, buffers.data());
+            gContext->PSSetConstantBuffers(kFrameSlot, 1, &buffers[3]);
             gContext->OMSetBlendState(blend, factor.data(), mask);
             gContext->OMSetDepthStencilState(depth, stencil);
             for (IUnknown* held : std::initializer_list<IUnknown*>{ shader, sampler, buffers[0], buffers[1], buffers[2], buffers[3], blend, depth })
@@ -537,10 +537,9 @@ namespace
         gContext->PSSetShader(a_shader, nullptr, 0);
         gContext->PSSetShaderResources(kFirstTextureSlot, kBoundViews, views.data());
         gContext->PSSetSamplers(kSamplerSlot, 1, &gSampler);
-        gContext->PSSetConstantBuffers(kFieldSlot, 1, &a_field);
-        gContext->PSSetConstantBuffers(kPieceSlot, 1, &gPieceBuffer);
+        ID3D11Buffer* const surface[] = { gShoreBuffer, a_field, gPieceBuffer };
+        gContext->PSSetConstantBuffers(kShoreSlot, 3, surface);
         gContext->PSSetConstantBuffers(kFrameSlot, 1, &gFrameBuffer);
-        gContext->PSSetConstantBuffers(kShoreSlot, 1, &gShoreBuffer);
     }
 
     // The shape just drawn, drawn once more with the game's vertex shader and buffers still bound and our pixel shader
@@ -627,9 +626,13 @@ namespace
 
     bool PreparePiece(const RE::BSRenderPass* a_pass)
     {
-        std::array<std::array<float, 4>, 5> data{};
-        const auto& middle = a_pass->geometry->worldBound.center;
-        data[0] = { gPiece == Piece::Cracked ? 1.0f : 0.0f, middle.x, middle.y, 0.0f };
+        PieceData data{};
+        // Only HitCracks reads the centre. Adjacent intact pieces can share
+        // an upload when all four refreeze records also match.
+        if (gPiece == Piece::Cracked) {
+            const auto& middle = a_pass->geometry->worldBound.center;
+            data[0] = { 1.0f, middle.x, middle.y, 0.0f };
+        }
         NewIce(a_pass->geometry, std::span<std::array<float, 4>, 4>(data.data() + 1, 4));
         // During replay the opaque blend state is still pending at SetupGeometry. The device can still hold the previous
         // draw's blend state, so check the piece itself here. A fracture decal keeps its own blending.
@@ -648,7 +651,7 @@ namespace
                     return false;
             }
         }
-        if (!gFieldUploaded || !UpdateBuffer(gPieceBuffer, data.data(), sizeof(data)))
+        if (!gFieldUploaded || !gLastPieceData.Store(data, [&] { return UpdateBuffer(gPieceBuffer, data.data(), sizeof(data)); }))
             return false;
         const bool behind = gReplaying && gHaveBehind;
         gFrame.inputs = (gPieceAlphaTest ? WaterTechnique::kAlphaTest : 0) | (behind ? WaterTechnique::kBehind : 0) | (gPieceShadow ? WaterTechnique::kShadowMask : 0);
@@ -991,6 +994,7 @@ namespace
 
     bool CreateResources()
     {
+        gLastFrameData.valid = gLastPieceData.valid = false;
         const std::filesystem::path folder = std::filesystem::current_path() / "Data" / "SKSE" / "Plugins" / "FrozenWater";
         constexpr std::array<const char*, 5> fields{ "cracks.dds", "bubbles.dds", "skin.dds", "floes.dds", "drift.dds" };
         bool ok = true;

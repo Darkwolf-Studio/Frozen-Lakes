@@ -1,10 +1,32 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 /** @brief What our pixel shaders are told of a draw: which of the game's textures it bound. */
 namespace WaterTechnique
 {
+    // Tracks the exact contents of a dedicated dynamic constant buffer.
+    // A failed write or resource recreation invalidates every cached byte.
+    template <class T>
+    struct LastUpload
+    {
+        static_assert(std::is_trivially_copyable_v<T>);
+        T value{};
+        bool valid{};
+
+        bool Store(const T& a_data, auto&& a_write)
+        {
+            if (valid && std::memcmp(&value, &a_data, sizeof(T)) == 0)
+                return true;
+            valid = a_write();
+            if (valid)
+                std::memcpy(&value, &a_data, sizeof(T));
+            return valid;
+        }
+    };
+
     /** @brief Must match FrameInputs in IcePiece.hlsl. */
     enum Input : std::uint32_t
     {
