@@ -73,7 +73,6 @@ cbuffer FrozenWaterPiece : register(b10)
 #define ICE_GROUND_SNOW_COLOR(ground, kind) ToLinear(ground)
 #define ICE_PIECE_DATA(index) PieceData[index]
 #define ICE_LAKE_SHEET
-#define ICE_FIXED_PLATES ((FrameInputs & InputEnb) != 0)
 
 float3 ToLinear(float3 color) { return pow(abs(color), 2.2); }
 float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
