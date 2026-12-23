@@ -352,7 +352,7 @@ def source_files(source):
             "IceMap.h", "Inflate.h", "WaterKind.h", "WaterTechnique.h",
         ),
         "runtime/shaders": ("IcePiece.hlsl", "IceShore.hlsl"),
-        "runtime/shaders/FrozenWater": ("Ice.hlsli", "LakeIce.hlsli", "LakeSnow.hlsli", "ShoreIce.hlsli", "WaterIce.hlsli"),
+        "runtime/shaders/FrozenWater": ("Ice.hlsli", "LakeIce.hlsli", "LakeSnow.hlsli", "PointLights.hlsli", "ShoreIce.hlsli", "WaterIce.hlsli"),
         "runtime/Data/SKSE/Plugins": ("FrozenWater.ini",),
         "runtime/Data/SKSE/Plugins/FrozenWater": ICE_FILES,
         "runtime/tests": ("AlbedoSample.cpp", "IceCombatTests.cpp", "IceDataTests.cpp", "IlinaltaTests.cpp", "LakeMapSmoke.cpp", "LakeTests.cpp",

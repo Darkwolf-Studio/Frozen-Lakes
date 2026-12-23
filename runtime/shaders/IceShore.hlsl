@@ -16,6 +16,10 @@ cbuffer PerGeometry : register(b2)
 {
     float3 DirLightDirection : packoffset(c0);
     float3 DirLightColor : packoffset(c1);
+    float4 ShadowLightMaskSelect : packoffset(c2);  // which shadow mask channel each shadowed point light reads
+    float4 PointLightPosition[7] : packoffset(c15);  // in the shape's own space, the radius in w too
+    float4 PointLightColor[7] : packoffset(c22);
+    float2 NumLightNumShadowLight : packoffset(c29);
     row_major float3x4 DirectionalAmbient : packoffset(c11);
 }
 
@@ -59,6 +63,7 @@ static const uint InputShadowMask = 64;
 static const uint InputEnb = 1024;
 Texture2D<float4> ShadowMaskTex : register(t14);
 #include "FrozenWater/LakeSnow.hlsli"
+#include "FrozenWater/PointLights.hlsli"
 
 struct PS_INPUT
 {
@@ -120,16 +125,16 @@ float4 main(PS_INPUT input) : SV_Target0
     const float3 match = pow(sunGamma + skyGamma, 2.2) / max(pow(sunGamma, 2.2) + pow(skyGamma, 2.2), 1e-6);
     const float3 sun = pow(sunGamma, 2.2) * match * ICE_SCATTER;
     const float3 sky = pow(skyGamma, 2.2) * match * ICE_SCATTER;
-    float shadow = 1.0;
+    float4 shadowMask = 1.0;
     [branch] if (FrameInputs & InputShadowMask)
-        shadow = ShadowMaskTex.Load(int3(input.Position.xy, 0)).x;
+        shadowMask = ShadowMaskTex.Load(int3(input.Position.xy, 0));
     // Follow the slope of the bank instead of lighting every mound as flat, exposed snow.
     const float rise = smoothstep(19.0, 40.0, above);
     const float3 normal = normalize(lerp(snowNormal, vertexNormal, 0.55 * rise));
     float3 ground = 0.0;
     [branch] if (FrozenWaterGroundSnowKind != 0)
         ground = FrozenWater::SampleGroundSnow(frac(world.xy / FrozenWater::GroundSnowTile), uvDx, uvDy);
-    const float3 snow = LakeSnowGamma(ground, grain, sky, sun, saturate(dot(normal, normalize(DirLightDirection))), shadow, 0.0);
+    const float3 snow = LakeSnowGamma(ground, grain, sky, sun, saturate(dot(normal, normalize(DirLightDirection))), shadowMask.x, PointLights(input.ModelPosition, normal, shadowMask));
     float2 drift = LakeSnowRelief(world.xy, uvDx * FrozenWater::GroundSnowTile, uvDy * FrozenWater::GroundSnowTile);
     const float feather = saturate(collar + (drift.x - 0.5) * 2.6 * collar * (1.0 - collar));
     // A dry neighbour can change the shape of the bank, but must not show
