@@ -15,7 +15,7 @@ cbuffer PerGeometry : register(b2)
     float3 DirLightColor : packoffset(c1);      // its colour, gamma, as the game (or ENB) set it for this draw
     float4 ShadowLightMaskSelect : packoffset(c2);  // which shadow mask channel each shadowed point light reads
     float4 MaterialData : packoffset(c3);           // the material's alpha in z
-    float4 PointLightPosition[7] : packoffset(c15);  // from the camera, the radius in w
+    float4 PointLightPosition[7] : packoffset(c15);  // in the shape's own space, the radius in w too
     float4 PointLightColor[7] : packoffset(c22);
     float2 NumLightNumShadowLight : packoffset(c29);
     row_major float3x4 DirectionalAmbient : packoffset(c11);  // the sky's light by direction, gamma
@@ -79,6 +79,7 @@ float3 ToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
 
 #include "FrozenWater/LakeIce.hlsli"
 #include "FrozenWater/LakeSnow.hlsli"
+#include "FrozenWater/PointLights.hlsli"
 
 struct PS_INPUT
 {
@@ -194,17 +195,7 @@ PS_OUTPUT main(PS_INPUT input)
         shadowMask = lerp(1.0, shadowMask, saturate(1.0 - behindPath));
 
     const float sunCos = saturate(dot(ice.normal, sunDirection));
-    // The game's own point lights, as its Lighting pass falls them off: (1 - (d / r)^2) in gamma
-    float3 points = 0.0;
-    const uint lights = min(7u, uint(NumLightNumShadowLight.x));
-    const uint shadowLights = min(4u, uint(NumLightNumShadowLight.y));
-    [loop] for (uint light = 0; light < lights; ++light)
-    {
-        const float3 toLight = PointLightPosition[light].xyz - cameraRelative;
-        const float reach = saturate(length(toLight) / PointLightPosition[light].w);
-        const float shadow = light < shadowLights ? shadowMask[uint(ShadowLightMaskSelect[light])] : 1.0;
-        points += ToLinear(PointLightColor[light].rgb * (1.0 - reach * reach)) * saturate(dot(ice.normal, normalize(toLight))) * shadow;
-    }
+    const float3 points = PointLights(input.ModelPosition, ice.normal, shadowMask);
     float3 color = base * (sky + sun * sunCos * shadowMask.x + points);
     [branch] if (ice.snow > 0.0)
     {
