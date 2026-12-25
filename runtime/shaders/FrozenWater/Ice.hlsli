@@ -140,7 +140,8 @@ namespace FrozenWater
 
 	float3 UnpackHash(uint n)
 	{
-		return float3(n & 0x7ffu, (n >> 11) & 0x7ffu, n >> 22) * float3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
+		// Never a shift and a mask: they compile to ubfe, which ENB leaves out when it rebuilds a pixel shader, and the value is then random
+		return float3(n & 0x7ffu, float(n & 0x3ff800u) / 2048.0, n >> 22) * float3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
 	}
 
 	// Smooth noise between the hashes of the four nearest whole places, 0 to 1
