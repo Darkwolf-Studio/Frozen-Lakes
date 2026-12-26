@@ -162,8 +162,7 @@ namespace FrozenWater
 		int2 cell = int2(floor(place));
 		float2 inside = place - cell + 0.5;
 		const uint4 h = CornerHashes(cell);
-		// Picked by order, never by an exact match with the smallest distance: a driver may round the same distance two ways, and the match then
-		// fails pixel by pixel
+		// Picked by order in one pass, so every pixel has a nearest and a second point whatever the distances are
 		float2 nearest = 0.0, second = 0.0;
 		float nearestSquare = 64.0, secondSquare = 64.0;
 		float3 seed = 0.0;
